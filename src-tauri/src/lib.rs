@@ -465,6 +465,8 @@ fn parse_rar_block(data: &[u8], offset: u64) -> Result<RarBlock> {
     let mut p = 0;
     let kind = read_vint(body, &mut p)?;
     let flags = read_vint(body, &mut p)?;
+    // Split-volume file data: general header flags 0x08 = data continues in next volume, 0x10 = data starts in previous volume.
+    if flags & (0x08 | 0x10) != 0 { return Err(ArkError::Message("split RAR5 volumes are not supported".into())); }
     let extra_size = if flags & 1 != 0 { read_vint(body, &mut p)? as usize } else { 0 };
     let data_size = if flags & 2 != 0 { read_vint(body, &mut p)? } else { 0 };
     let mut archive_flags = None;
@@ -473,8 +475,6 @@ fn parse_rar_block(data: &[u8], offset: u64) -> Result<RarBlock> {
         archive_flags = Some(read_vint(body, &mut p)?);
     } else if kind == 2 || kind == 3 {
         let file_flags = read_vint(body, &mut p)?;
-        // Split-volume file data: bit 4 = continues in next volume, bit 5 = starts in previous volume.
-        if file_flags & (16 | 32) != 0 { return Err(ArkError::Message("split RAR5 volumes are not supported".into())); }
         let unpacked = read_vint(body, &mut p)?;
         let _attrs = read_vint(body, &mut p)?;
         let mut crc32 = None;
@@ -486,15 +486,16 @@ fn parse_rar_block(data: &[u8], offset: u64) -> Result<RarBlock> {
         if p + name_len > body.len() { return Err(ArkError::Message("truncated RAR5 filename".into())); }
         let path = clean_entry_path(&String::from_utf8_lossy(&body[p..p + name_len]));
         let extras = if extra_size != 0 && extra_size <= body.len() { &body[body.len() - extra_size..] } else { &[] };
-        // RAR5 file header flags: bit 6 marks the file as encrypted.
-        let mut encrypted = file_flags & 64 != 0;
-        // Also scan the extra area for a file-encryption record (type 1).
+        // Scan the extra area for a file-encryption record (type 1). Each record
+        // starts with a variable-length size, then a variable-length type.
+        let mut encrypted = false;
         let mut extra_pos = 0usize;
-        while extra_pos + 3 <= extras.len() {
-            let rec_size = le_u16(extras, extra_pos)? as usize;
-            if rec_size < 1 || extra_pos + 2 + rec_size > extras.len() { break; }
-            if extras[extra_pos + 2] == 1 { encrypted = true; }
-            extra_pos += 2 + rec_size;
+        while extra_pos < extras.len() {
+            let size = read_vint(extras, &mut extra_pos)? as usize;
+            if size == 0 || size > extras.len() - extra_pos { break; }
+            let mut q = extra_pos;
+            if read_vint(extras, &mut q)? == 1 { encrypted = true; }
+            extra_pos += size;
         }
         let kind_name = if kind == 3 { "service" } else if file_flags & 1 != 0 { "folder" } else { "file" };
         entry = Some(ArchiveEntry {
