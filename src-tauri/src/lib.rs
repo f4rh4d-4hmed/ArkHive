@@ -239,9 +239,7 @@ impl ArchiveSource {
                 let mut file = tokio::fs::File::open(path).await?;
                 file.seek(std::io::SeekFrom::Start(start)).await?;
                 let mut bytes = vec![0; len];
-                let got = file.read(&mut bytes).await?;
-                bytes.truncate(got);
-                if got != len { return Err(ArkError::Message("local archive ended before the requested range".into())); }
+                file.read_exact(&mut bytes).await.map_err(|error| if error.kind() == std::io::ErrorKind::UnexpectedEof { ArkError::Message("local archive ended before the requested range".into()) } else { ArkError::from(error) })?;
                 Ok(bytes)
             }
             Self::Http(source) => {
@@ -368,6 +366,7 @@ async fn index_zip(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<Archive
     let mut cd_size = le_u32(&tail, i + 12)? as u64;
     let mut cd_offset = le_u32(&tail, i + 16)? as u64;
     let mut version = "ZIP".to_string();
+    let mut anchor = tail_offset + i as u64;
     if disk != 0 || central_disk != 0 { return Err(ArkError::Message("split ZIP archives are not supported".into())); }
     if (&tail[i.saturating_sub(20)..i]).starts_with(ZIP64_LOCATOR) || entries_count == 0xffff || cd_size == 0xffff_ffff || cd_offset == 0xffff_ffff {
         if i < 20 || &tail[i - 20..i - 16] != ZIP64_LOCATOR { return Err(ArkError::Message("ZIP64 locator is missing".into())); }
@@ -379,10 +378,10 @@ async fn index_zip(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<Archive
         cd_size = le_u64(&z, 40)?;
         cd_offset = le_u64(&z, 48)?;
         version = "ZIP64".into();
+        anchor = z64_offset;
     }
     if cd_size == 0 { return Ok((vec![], version, None)); }
     if cd_size > 256 * 1024 * 1024 { return Err(ArkError::Message("central directory is unusually large (>256 MiB); refusing unsafe metadata allocation".into())); }
-    let anchor = tail_offset + i as u64;
     let shift = anchor.checked_sub(cd_size).and_then(|v| v.checked_sub(cd_offset)).unwrap_or(0);
     let cd_start = cd_offset.checked_add(shift).ok_or_else(|| ArkError::Message("ZIP central-directory offset overflow".into()))?;
     if cd_start + cd_size > probe.size { return Err(ArkError::Message("ZIP central directory points outside the archive".into())); }
@@ -474,6 +473,8 @@ fn parse_rar_block(data: &[u8], offset: u64) -> Result<RarBlock> {
         archive_flags = Some(read_vint(body, &mut p)?);
     } else if kind == 2 || kind == 3 {
         let file_flags = read_vint(body, &mut p)?;
+        // Split-volume file data: bit 4 = continues in next volume, bit 5 = starts in previous volume.
+        if file_flags & (16 | 32) != 0 { return Err(ArkError::Message("split RAR5 volumes are not supported".into())); }
         let unpacked = read_vint(body, &mut p)?;
         let _attrs = read_vint(body, &mut p)?;
         let mut crc32 = None;
@@ -485,7 +486,16 @@ fn parse_rar_block(data: &[u8], offset: u64) -> Result<RarBlock> {
         if p + name_len > body.len() { return Err(ArkError::Message("truncated RAR5 filename".into())); }
         let path = clean_entry_path(&String::from_utf8_lossy(&body[p..p + name_len]));
         let extras = if extra_size != 0 && extra_size <= body.len() { &body[body.len() - extra_size..] } else { &[] };
-        let encrypted = extras.windows(1).any(|_| false) || false; // RAR encryption requires extra-field decoding; marked below when block says so.
+        // RAR5 file header flags: bit 6 marks the file as encrypted.
+        let mut encrypted = file_flags & 64 != 0;
+        // Also scan the extra area for a file-encryption record (type 1).
+        let mut extra_pos = 0usize;
+        while extra_pos + 3 <= extras.len() {
+            let rec_size = le_u16(extras, extra_pos)? as usize;
+            if rec_size < 1 || extra_pos + 2 + rec_size > extras.len() { break; }
+            if extras[extra_pos + 2] == 1 { encrypted = true; }
+            extra_pos += 2 + rec_size;
+        }
         let kind_name = if kind == 3 { "service" } else if file_flags & 1 != 0 { "folder" } else { "file" };
         entry = Some(ArchiveEntry {
             path, kind: kind_name.into(), size: if file_flags & 8 != 0 { 0 } else { unpacked }, packed_size: data_size,
@@ -521,7 +531,9 @@ async fn index_rar5(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<Archiv
             Err(e) => { warning = Some(format!("index stops at byte {offset}: {e}")); break; }
         };
         if block.kind == 1 {
-            solid = block.archive_flags.unwrap_or(0) & 4 != 0;
+            let flags = block.archive_flags.unwrap_or(0);
+            if flags & 1 != 0 { return Err(ArkError::Message("split RAR5 volumes are not supported".into())); }
+            solid = flags & 4 != 0;
             main_end = Some(offset + block.total_header);
         }
         if block.kind == 4 { return Err(ArkError::Message("encrypted RAR5 archives are not supported".into())); }
@@ -742,11 +754,26 @@ async fn extract_rar_with_unrar(source: &ArchiveSource, entry: &ArchiveEntry, ar
     let end_body = [3u8, 5, 0, 0]; let mut hasher = Hasher::new(); hasher.update(&end_body); output_file.write_all(&hasher.finalize().to_le_bytes()).await?; output_file.write_all(&end_body).await?;
     output_file.flush().await?; drop(output_file);
     progress(entry.packed_size);
-    let out_dir = output.parent().ok_or_else(|| ArkError::Message("invalid output path".into()))?.to_path_buf();
-    let result = tokio::process::Command::new("unrar").arg("x").arg("-o+").arg("-idq").arg(&fragment).arg(&out_dir).output().await;
+    // `unrar x` keeps the entry's internal path, so extract into the archive's
+    // root folder (the destination already includes the entry path) and then
+    // verify the expected file was produced.
+    let archive_root = {
+        let mut root = output.to_path_buf();
+        for _ in Path::new(&entry.path).components().filter(|c| matches!(c, Component::Normal(_))) {
+            if !root.pop() { break; }
+        }
+        root
+    };
+    tokio::fs::create_dir_all(&archive_root).await?;
+    let result = tokio::process::Command::new("unrar").arg("x").arg("-o+").arg("-idq").arg(&fragment).arg(&archive_root).output().await;
     let _ = tokio::fs::remove_file(&fragment).await;
     match result {
-        Ok(result) if result.status.success() => Ok(()),
+        Ok(result) if result.status.success() => {
+            if !tokio::fs::try_exists(&output).await.unwrap_or(false) {
+                return Err(ArkError::Message(format!("unrar reported success but did not produce the expected file '{}'", output.display())));
+            }
+            Ok(())
+        }
         Ok(result) => Err(ArkError::Message(format!("unrar failed: {}", String::from_utf8_lossy(&result.stderr).trim()))),
         Err(_) => Err(ArkError::Message("compressed RAR5 extraction requires the `unrar` executable on PATH; stored RAR files work without it".into())),
     }

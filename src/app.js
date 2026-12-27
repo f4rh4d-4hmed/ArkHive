@@ -155,11 +155,10 @@ function archiveView(tab) {
   </section>`;
 }
 
-function libraryTree(records, node = { folders: new Map(), records: [] }, path = '') {
-  if (!records) return '';
+function libraryTree(node = { folders: new Map(), records: [] }, path = '') {
   if (node === undefined) return '';
   const output = [];
-  [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([name, child]) => output.push(`<li class="library-branch"><details open><summary>${icon('chevron')}${icon('folder')}<span>${esc(name)}</span></summary><ul>${libraryTree(null, child)}</ul></details></li>`));
+  [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([name, child]) => output.push(`<li class="library-branch"><details open><summary>${icon('chevron')}${icon('folder')}<span>${esc(name)}</span></summary><ul>${libraryTree(child)}</ul></details></li>`));
   node.records.forEach(record => {
     const percent = record.size ? Math.min(100, Math.round(record.downloaded / record.size * 100)) : 0;
     const status = record.status === 'complete' ? 'done' : record.status === 'failed' ? 'failed' : record.status === 'downloading' ? 'active' : 'queued';
@@ -183,7 +182,7 @@ function libraryView() {
   const queued = state.downloads.filter(record => record.status === 'queued').length;
   return `<section class="library-view view-enter"><header class="library-head"><div><div class="eyebrow"><span></span> Download workspace</div><h1>Your <em>Library</em></h1><p>${state.downloads.length ? `${active ? `${active} downloading` : queued ? `${queued} in queue` : 'All clear'} · ${state.downloads.filter(item => item.status === 'complete').length} completed` : 'Selected archive files land here in a sequential queue.'}</p></div><button class="secondary-button" data-action="new-tab">${icon('plus')} New archive</button></header>
     <section class="queue-overview"><div><span>QUEUE</span><strong>${active + queued}</strong><small>active & waiting</small></div><div><span>COMPLETE</span><strong>${state.downloads.filter(item => item.status === 'complete').length}</strong><small>files ready</small></div><div><span>TRANSFERRED</span><strong>${bytes(state.downloads.reduce((sum, item) => sum + Number(item.downloaded || 0), 0))}</strong><small>this session</small></div><div class="queue-mode">${icon('download')}<p><b>Sequential mode</b><br>One file at a time</p></div></section>
-    <section class="library-tree-shell"><div class="library-tree-title"><span>EXPLORER</span><span>${state.downloads.length} items</span></div>${grouped.size ? `<ul class="library-tree">${[...grouped.entries()].map(([name, records]) => `<li class="archive-root"><details open><summary>${icon('chevron')}${icon('archive')}<b>${esc(name)}</b><small>${records.length}</small></summary><ul>${libraryTree(null, makeLibraryNode(records))}</ul></details></li>`).join('')}</ul>` : `<div class="library-empty"><div>${icon('library')}</div><h2>The library is quiet.</h2><p>Browse an archive and select exactly what you need.</p><button class="download-button" data-action="new-tab">${icon('plus')} Open archive</button></div>`}</section>
+    <section class="library-tree-shell"><div class="library-tree-title"><span>EXPLORER</span><span>${state.downloads.length} items</span></div>${grouped.size ? `<ul class="library-tree">${[...grouped.entries()].map(([name, records]) => `<li class="archive-root"><details open><summary>${icon('chevron')}${icon('archive')}<b>${esc(name)}</b><small>${records.length}</small></summary><ul>${libraryTree(makeLibraryNode(records))}</ul></details></li>`).join('')}</ul>` : `<div class="library-empty"><div>${icon('library')}</div><h2>The library is quiet.</h2><p>Browse an archive and select exactly what you need.</p><button class="download-button" data-action="new-tab">${icon('plus')} Open archive</button></div>`}</section>
   </section>`;
 }
 
