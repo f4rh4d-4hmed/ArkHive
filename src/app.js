@@ -58,13 +58,18 @@ function icon(name) {
 function activeTab() { return state.tabs.find(tab => tab.id === state.activeId) || state.tabs.find(tab => tab.type === 'new') || state.tabs[0]; }
 function archiveTab(id) { return state.tabs.find(tab => tab.id === id && tab.type === 'archive'); }
 function folderTree(entries) {
-  const root = { folders: new Map(), files: [] };
+  const root = { folders: new Map(), files: [], totalSize: 0, fileCount: 0 };
   for (const entry of entries.filter(item => item.kind === 'file')) {
     const parts = entry.path.split('/').filter(Boolean);
+    const size = Number(entry.size || 0);
     let node = root;
+    node.totalSize += size;
+    node.fileCount += 1;
     parts.slice(0, -1).forEach(part => {
-      if (!node.folders.has(part)) node.folders.set(part, { folders: new Map(), files: [] });
+      if (!node.folders.has(part)) node.folders.set(part, { folders: new Map(), files: [], totalSize: 0, fileCount: 0 });
       node = node.folders.get(part);
+      node.totalSize += size;
+      node.fileCount += 1;
     });
     node.files.push(entry);
   }
@@ -191,9 +196,9 @@ function archiveNode(node, context, path = '', depth = 0) {
     const partial = !checked && childPaths.some(item => selected.has(item));
     const isCollapsed = collapsed?.has(relative);
     blocks.push(`<li class="tree-folder${isCollapsed ? ' collapsed' : ''}" style="--depth:${depth}"><div class="tree-row folder-row" data-folder="${esc(relative)}">
-      <button class="folder-toggle" data-folder-toggle="${esc(relative)}">${icon('chevron')}</button>
+      <button class="folder-toggle" type="button" data-folder-toggle="${esc(relative)}" aria-expanded="${!isCollapsed}" aria-label="${isCollapsed ? 'Expand' : 'Collapse'} ${esc(name)}">${icon('chevron')}</button>
       <input type="checkbox" data-folder-select="${esc(relative)}" ${checked ? 'checked' : ''} ${partial ? 'data-partial="true"' : ''}/>
-      ${icon('folder')}<span>${esc(name)}</span><small>${childPaths.length}</small>
+      ${icon('folder')}<span>${esc(name)}</span><small>${bytes(child.totalSize)}</small><em title="${child.fileCount.toLocaleString()} ${child.fileCount === 1 ? 'file' : 'files'}">${child.fileCount.toLocaleString()}</em>
     </div><ul>${archiveNode(child, context, relative, depth + 1)}</ul></li>`);
   });
   node.files.sort((a, b) => a.path.localeCompare(b.path)).forEach(file => {
@@ -554,17 +559,24 @@ document.addEventListener('change', event => {
 document.addEventListener('click', event => {
   if (!(event.target instanceof Element)) return;
   if (event.target.matches('[data-settings-backdrop]')) { closeSettings(); return; }
-  const target = event.target.closest('[data-action], [data-tab], [data-close-tab], [data-folder-toggle], [data-theme], [data-remove-proxy]'); if (!target) return;
+  if (event.target.closest('[data-folder-select]')) return;
+  const target = event.target.closest('[data-action], [data-tab], [data-close-tab], [data-folder-toggle], [data-folder], [data-theme], [data-remove-proxy]'); if (!target) return;
   if (target.closest('button, a')) event.preventDefault();
   if (target.dataset.tab) { state.activeId = target.dataset.tab; render(); return; }
   if (target.dataset.closeTab) { closeTab(target.dataset.closeTab); return; }
-  if (target.dataset.folderToggle) {
-    const folder = target.dataset.folderToggle;
+  const folder = target.dataset.folderToggle || target.dataset.folder;
+  if (folder) {
     const tab = activeTab();
     if (tab?.type === 'archive') {
       const collapsed = state.collapsed.get(tab.id) || new Set();
       const row = target.closest('.tree-folder');
       const isCollapsed = row?.classList.toggle('collapsed');
+      const toggleBtn = row?.querySelector(':scope > .folder-row > .folder-toggle');
+      if (toggleBtn) {
+        toggleBtn.setAttribute('aria-expanded', String(!isCollapsed));
+        const name = folder.split('/').pop() || folder;
+        toggleBtn.setAttribute('aria-label', `${isCollapsed ? 'Expand' : 'Collapse'} ${name}`);
+      }
       if (isCollapsed) collapsed.add(folder); else collapsed.delete(folder);
       state.collapsed.set(tab.id, collapsed);
     }
