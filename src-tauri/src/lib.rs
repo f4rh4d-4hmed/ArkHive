@@ -1449,7 +1449,7 @@ async fn process_queue(app: AppHandle) {
 fn downloads_root() -> Result<PathBuf> {
     let base = dirs_next::home_dir().map(|path| path.join("Downloads"))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("Downloads"));
-    Ok(base.join("ArkHive"))
+    Ok(base)
 }
 
 fn output_path(root: &Path, archive_name: &str, entry_path: &str) -> Result<PathBuf> {
@@ -1550,7 +1550,7 @@ async fn inflate_deflate(packed: PathBuf, output: PathBuf, expected_size: u64, e
     Ok(())
 }
 
-async fn extract_rar_with_unrar(source: &ArchiveSource, entry: &ArchiveEntry, archive_name: &str, output: &Path, _settings: &Settings, solid: bool, main_end: u64, progress: impl Fn(u64)) -> Result<()> {
+async fn extract_rar_with_unrar(source: &ArchiveSource, entry: &ArchiveEntry, archive_name: &str, output: &Path, _settings: &Settings, solid: bool, _main_end: u64, progress: impl Fn(u64)) -> Result<()> {
     if solid { return Err(ArkError::Message("solid RAR extraction needs preceding archive data and is intentionally not fetched blindly; select a non-solid RAR or extract with a full archive tool".into())); }
     let run_id = Uuid::new_v4();
     let fragment_dir = output.parent().unwrap_or_else(|| Path::new(".")).join(".arkhive-fragments");
@@ -1558,11 +1558,17 @@ async fn extract_rar_with_unrar(source: &ArchiveSource, entry: &ArchiveEntry, ar
     let fragment = fragment_dir.join(format!("{run_id}-{archive_name}.rar"));
     let extract_dir = fragment_dir.join(format!("{run_id}-out"));
     let result: Result<()> = async {
-        let main = source.read_range(0, main_end as usize).await?;
         let file_block = source.read_range(entry.header_offset, (entry.header_size + entry.packed_size) as usize).await?;
         let mut output_file = tokio::fs::File::create(&fragment).await?;
         output_file.write_all(RAR5_SIGNATURE).await?;
-        output_file.write_all(&main[RAR5_SIGNATURE.len()..]).await?;
+        // Write a minimal synthetic RAR5 main header (size=3, type=1, header_flags=0, archive_flags=0)
+        // so locator extra records (Quick Open / Recovery Record offsets) from the full archive do not
+        // point past the end of this single-file fragment.
+        let main_body = [3u8, 1, 0, 0];
+        let mut main_hasher = Hasher::new();
+        main_hasher.update(&main_body);
+        output_file.write_all(&main_hasher.finalize().to_le_bytes()).await?;
+        output_file.write_all(&main_body).await?;
         output_file.write_all(&file_block).await?;
         // Valid RAR5 end block: CRC32 of size/type/flags/end-flags + block body.
         let end_body = [3u8, 5, 0, 0]; let mut hasher = Hasher::new(); hasher.update(&end_body); output_file.write_all(&hasher.finalize().to_le_bytes()).await?; output_file.write_all(&end_body).await?;
