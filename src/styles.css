@@ -129,6 +129,19 @@ code { font: 10px "DM Mono", monospace; color: var(--muted); }
 .download-button b { min-width: 10px; font: 600 10px "DM Mono", monospace; }
 .archive-warning { margin: 22px 0 -4px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--warning) 38%, transparent); background: color-mix(in srgb, var(--warning) 9%, transparent); color: color-mix(in srgb, var(--warning) 70%, var(--text)); border-radius: 9px; display: flex; align-items: flex-start; gap: 8px; font-size: 11px; line-height: 1.5; }
 .archive-warning .icon { width: 15px; height: 15px; flex: 0 0 auto; }
+.index-progress-card { margin-top: 22px; padding: 13px 15px; border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--line-strong)); border-radius: 11px; background: linear-gradient(90deg, color-mix(in srgb, var(--accent-wash) 72%, var(--panel)), var(--panel)); }
+.index-progress-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 10px; font-size: 11px; }
+.index-progress-status { display: inline-flex; align-items: center; gap: 8px; color: var(--text); }
+.index-progress-status .icon { width: 14px; height: 14px; color: var(--accent-bright); }
+.index-progress-status b { font-weight: 600; }
+.index-progress-meta { display: inline-flex; align-items: center; gap: 12px; color: var(--muted); font: 10px "DM Mono", monospace; }
+.index-progress-meta [data-index-pct] { color: var(--accent-bright); }
+.index-progress-track { position: relative; height: 6px; border-radius: 999px; background: color-mix(in srgb, var(--line-strong) 80%, transparent); overflow: hidden; }
+.index-progress-track > i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), var(--accent-bright)); transition: width .18s ease-out; }
+.index-progress-track.indeterminate > i { position: absolute; left: 0; top: 0; width: 35% !important; animation: index-indeterminate 1.25s ease-in-out infinite; }
+@keyframes index-indeterminate { 0% { transform: translateX(-110%); } 100% { transform: translateX(300%); } }
+.indexing-empty { display: flex !important; gap: 8px; align-items: center; justify-content: center; }
+.indexing-empty .icon { width: 15px; height: 15px; color: var(--accent-bright); }
 .explorer-toolbar { margin-top: 30px; display: flex; gap: 12px; align-items: center; justify-content: space-between; }
 .search-box { width: 310px; height: 37px; padding: 0 11px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--panel); display: flex; align-items: center; gap: 7px; transition: .2s; }
 .search-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-wash); }
@@ -158,8 +171,10 @@ code { font: 10px "DM Mono", monospace; color: var(--muted); }
 .tree-folder.collapsed > ul { display: none; }
 .tree-folder.collapsed .folder-toggle .icon { transform: rotate(-90deg); }
 .empty-tree { height: 250px; display: grid; place-items: center; color: var(--muted); font-size: 12px; }
-.archive-footer { display: flex; justify-content: space-between; margin-top: 12px; color: var(--dim); font-size: 10px; }
+.archive-footer { display: flex; justify-content: space-between; gap: 12px; margin-top: 12px; color: var(--dim); font-size: 10px; }
 .archive-footer span { display: inline-flex; align-items: center; gap: 6px; }
+.archive-footer strong { color: var(--text); font-family: "DM Mono", monospace; font-weight: 500; }
+.archive-footer .usage-live { color: var(--accent-bright); font-family: "DM Mono", monospace; }
 .archive-footer .icon { width: 13px; height: 13px; color: var(--mint); }
 .library-view { padding-top: clamp(43px, 7vh, 74px); }
 .library-head h1 { margin: 10px 0 9px; }

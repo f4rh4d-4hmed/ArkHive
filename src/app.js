@@ -14,9 +14,10 @@ const state = {
   collapsed: new Map(),
   importDrafts: new Map(),
   settingsOpen: false,
-  settingsDraft: null,
-  importBusy: false
+  settingsDraft: null
 };
+
+const treePatchTimers = new Map();
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const esc = (value = '') => String(value).replace(/[&<>'"]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char]);
@@ -88,6 +89,67 @@ function tabBar() {
   </nav>`;
 }
 
+function extractInitialName(input = '') {
+  const trimmed = String(input).trim();
+  if (!trimmed) return 'Remote archive';
+  let url = trimmed;
+  if (/^curl(\.exe)?\s+/i.test(trimmed)) {
+    const match = trimmed.match(/--url(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i)
+      || trimmed.match(/https?:\/\/[^\s'"]+/i);
+    if (match) url = match[1] || match[2] || match[3] || match[0];
+  }
+  const clean = url.split('#')[0].split('?')[0];
+  const last = clean.split('/').filter(Boolean).pop() || 'Remote archive';
+  try {
+    return decodeURIComponent(last) || last;
+  } catch {
+    return last;
+  }
+}
+
+function indexPhaseLabel(phase) {
+  switch (phase) {
+    case 'connecting': return 'Connecting to server…';
+    case 'header': return 'Reading archive headers…';
+    case 'indexing': return 'Indexing archive contents…';
+    case 'done': return 'Index complete';
+    default: return 'Indexing…';
+  }
+}
+
+function archiveSubtitle(tab) {
+  const info = tab.archive;
+  const filesCount = info.entries.filter(entry => entry.kind === 'file').length;
+  const sizePart = info.totalSize ? `${bytes(info.totalSize)} · ` : '';
+  return `${info.sourceLabel} · ${sizePart}${filesCount.toLocaleString()} files${tab.indexing ? ' found' : ''}`;
+}
+
+function archiveFooterUsageHtml(tab) {
+  const info = tab.archive;
+  if (info.sourceType === 'local') {
+    return `${icon('info')} Metadata was read through byte ranges only. Files stream directly from Rust when queued.`;
+  }
+  const used = Number(info.bytesUsed ?? tab.indexProgress?.bytesUsed ?? 0);
+  return tab.indexing
+    ? `${icon('info')} Internet used during indexing: <strong>${bytes(used)}</strong> <span class="usage-live">(live)</span>`
+    : `${icon('info')} Internet used during indexing: <strong>${bytes(used)}</strong>`;
+}
+
+function archiveProgressHtml(tab) {
+  if (!tab.indexing) return '';
+  const prog = tab.indexProgress || { phase: 'connecting', progress: null, bytesUsed: 0, entriesFound: 0 };
+  const determinate = typeof prog.progress === 'number';
+  const pct = determinate ? Math.max(0, Math.min(100, Math.round(prog.progress))) : null;
+  const filesCount = tab.archive.entries.filter(entry => entry.kind === 'file').length;
+  return `<div class="index-progress-card" data-index-progress="${esc(tab.id)}">
+    <div class="index-progress-head">
+      <span class="index-progress-status">${icon('spinner')}<b data-index-phase>${esc(indexPhaseLabel(prog.phase))}</b></span>
+      <span class="index-progress-meta"><span data-index-count>${filesCount.toLocaleString()} files</span><span data-index-pct>${determinate ? `${pct}%` : 'Working…'}</span></span>
+    </div>
+    <div class="index-progress-track${determinate ? '' : ' indeterminate'}"><i data-index-bar style="width:${determinate ? pct : 35}%"></i></div>
+  </div>`;
+}
+
 function importView(tab) {
   const draft = state.importDrafts.get(tab.id) || { input: '', headers: '' };
   return `<section class="import-view view-enter" data-view="${esc(tab.id)}">
@@ -102,7 +164,7 @@ function importView(tab) {
       <label for="archive-url">Archive link or cURL command</label>
       <div class="url-entry">
         <span>${icon('link')}</span><textarea id="archive-url" rows="2" required placeholder="https://example.com/collection.zip&#10;or paste a complete cURL command">${esc(draft.input)}</textarea>
-        <button class="import-button" type="submit" ${state.importBusy ? 'disabled' : ''}>${state.importBusy ? `${icon('spinner')} Indexing` : `Index archive ${icon('chevron')}`}</button>
+        <button class="import-button" type="submit">Index archive ${icon('chevron')}</button>
       </div>
       <details class="headers-details">
         <summary>Custom request headers <span>cookies, referer, authorization</span></summary>
@@ -145,7 +207,10 @@ function archiveTreeHtml(tab) {
   const selected = state.selections.get(tab.id) || new Set();
   const filter = state.filters.get(tab.id) || '';
   const collapsed = state.collapsed.get(tab.id) || new Set();
-  return archiveNode(folderTree(tab.archive.entries), { selected, filter, collapsed }) || '<li class="empty-tree">No matching files</li>';
+  const html = archiveNode(folderTree(tab.archive.entries), { selected, filter, collapsed });
+  if (html) return html;
+  if (tab.indexing) return `<li class="empty-tree indexing-empty">${icon('spinner')} Scanning archive headers…</li>`;
+  return '<li class="empty-tree">No matching files</li>';
 }
 
 function archiveView(tab) {
@@ -154,16 +219,18 @@ function archiveView(tab) {
   const filter = state.filters.get(tab.id) || '';
   const files = info.entries.filter(entry => entry.kind === 'file');
   const total = files.reduce((sum, entry) => sum + Number(entry.size), 0);
-  const footerStatus = info.sourceType === 'local' ? 'Local archive' : info.rangeSupported ? 'Range verified' : 'Local archive';
+  const footerStatus = tab.indexing ? 'Indexing…' : info.sourceType === 'local' ? 'Local archive' : info.rangeSupported ? 'Range verified' : 'Local archive';
+  const chipLabel = info.version || (tab.indexing ? 'INDEXING' : 'ARCHIVE');
   return `<section class="archive-view view-enter" data-view="${esc(tab.id)}">
     <header class="archive-head">
-      <div class="archive-heading"><div class="archive-icon">${icon('archive')}</div><div><div class="archive-title-line"><h1>${esc(info.name)}</h1><span class="format-chip">${esc(info.version)}</span></div><p>${esc(info.sourceLabel)} · ${bytes(info.totalSize)} · ${files.length.toLocaleString()} files</p></div></div>
-      <div class="archive-actions"><button class="secondary-button" data-action="clear-selection" data-archive-tab="${esc(tab.id)}">Clear</button><button class="download-button" data-action="queue-selection" data-archive-tab="${esc(tab.id)}" ${selected.size ? '' : 'disabled'}>${icon('download')} Download <b>${selected.size || ''}</b></button></div>
+      <div class="archive-heading"><div class="archive-icon">${icon('archive')}</div><div><div class="archive-title-line"><h1 data-archive-name="${esc(tab.id)}">${esc(info.name)}</h1><span class="format-chip" data-archive-chip="${esc(tab.id)}">${esc(chipLabel)}</span></div><p data-archive-subtitle="${esc(tab.id)}">${esc(archiveSubtitle(tab))}</p></div></div>
+      <div class="archive-actions"><button class="secondary-button" data-action="clear-selection" data-archive-tab="${esc(tab.id)}" ${tab.indexing ? 'disabled' : ''}>Clear</button><button class="download-button" data-action="queue-selection" data-archive-tab="${esc(tab.id)}" ${!tab.indexing && selected.size ? '' : 'disabled'}>${icon('download')} Download <b>${selected.size || ''}</b></button></div>
     </header>
     ${info.warning ? `<aside class="archive-warning">${icon('warning')}<span>${esc(info.warning)}</span></aside>` : ''}
-    <div class="explorer-toolbar"><div class="search-box">${icon('search')}<input data-filter="${esc(tab.id)}" value="${esc(filter)}" placeholder="Filter ${files.length.toLocaleString()} files"/></div><div class="selection-summary"><button data-action="select-all" data-archive-tab="${esc(tab.id)}">Select all</button><span>${selected.size ? `${selected.size} selected · ${bytes([...selected].reduce((sum, path) => sum + (files.find(file => file.path === path)?.size || 0), 0))}` : `${bytes(total)} unpacked`}</span></div></div>
-    <div class="explorer-shell"><div class="explorer-label"><span>ARCHIVE CONTENTS</span><span>SIZE</span></div><ul class="file-tree">${archiveTreeHtml(tab)}</ul></div>
-    <footer class="archive-footer"><span>${icon('info')} Metadata was read through byte ranges only. Files stream directly from Rust when queued.</span><span>${footerStatus}</span></footer>
+    ${archiveProgressHtml(tab)}
+    <div class="explorer-toolbar"><div class="search-box">${icon('search')}<input data-filter="${esc(tab.id)}" value="${esc(filter)}" placeholder="Filter ${files.length.toLocaleString()} files"/></div><div class="selection-summary"><button data-action="select-all" data-archive-tab="${esc(tab.id)}" ${tab.indexing ? 'disabled' : ''}>Select all</button><span>${selected.size ? `${selected.size} selected · ${bytes([...selected].reduce((sum, path) => sum + (files.find(file => file.path === path)?.size || 0), 0))}` : `${bytes(total)} unpacked`}</span></div></div>
+    <div class="explorer-shell"><div class="explorer-label"><span>ARCHIVE CONTENTS</span><span>SIZE</span></div><ul class="file-tree" data-file-tree="${esc(tab.id)}">${archiveTreeHtml(tab)}</ul></div>
+    <footer class="archive-footer"><span class="internet-usage" data-index-usage="${esc(tab.id)}">${archiveFooterUsageHtml(tab)}</span><span data-footer-status="${esc(tab.id)}">${footerStatus}</span></footer>
   </section>`;
 }
 
@@ -238,6 +305,8 @@ async function refreshLibrary() {
 function newTab() { const tab = { id: id(), type: 'new', title: 'New tab' }; state.tabs.push(tab); state.activeId = tab.id; render(); }
 function closeTab(tabId) {
   if (tabId === 'library') return;
+  const timer = treePatchTimers.get(tabId);
+  if (timer) { clearTimeout(timer); treePatchTimers.delete(tabId); }
   const index = state.tabs.findIndex(tab => tab.id === tabId);
   state.tabs.splice(index, 1);
   state.selections.delete(tabId);
@@ -248,33 +317,190 @@ function closeTab(tabId) {
   render();
 }
 
+function clearTreeTimer(tabId) {
+  const timer = treePatchTimers.get(tabId);
+  if (timer) {
+    clearTimeout(timer);
+    treePatchTimers.delete(tabId);
+  }
+}
+
+function patchArchiveProgressDom(tab, flushTree = false) {
+  const tabSpan = document.querySelector(`.tab[data-tab="${CSS.escape(tab.id)}"] > span`);
+  if (tabSpan) tabSpan.textContent = tab.title;
+  if (state.activeId !== tab.id) return;
+
+  const titleEl = document.querySelector(`[data-archive-name="${CSS.escape(tab.id)}"]`);
+  if (titleEl) titleEl.textContent = tab.archive.name;
+  const chipEl = document.querySelector(`[data-archive-chip="${CSS.escape(tab.id)}"]`);
+  if (chipEl) chipEl.textContent = tab.archive.version || (tab.indexing ? 'INDEXING' : 'ARCHIVE');
+  const subtitleEl = document.querySelector(`[data-archive-subtitle="${CSS.escape(tab.id)}"]`);
+  if (subtitleEl) subtitleEl.textContent = archiveSubtitle(tab);
+  const usageEl = document.querySelector(`[data-index-usage="${CSS.escape(tab.id)}"]`);
+  if (usageEl) usageEl.innerHTML = archiveFooterUsageHtml(tab);
+  const filterInput = document.querySelector(`[data-filter="${CSS.escape(tab.id)}"]`);
+  const filesCount = tab.archive.entries.filter(entry => entry.kind === 'file').length;
+  if (filterInput) filterInput.placeholder = `Filter ${filesCount.toLocaleString()} files`;
+
+  const card = document.querySelector(`[data-index-progress="${CSS.escape(tab.id)}"]`);
+  if (card && tab.indexProgress) {
+    const prog = tab.indexProgress;
+    const determinate = typeof prog.progress === 'number';
+    const pct = determinate ? Math.max(0, Math.min(100, Math.round(prog.progress))) : null;
+    const phaseEl = card.querySelector('[data-index-phase]');
+    if (phaseEl) phaseEl.textContent = indexPhaseLabel(prog.phase);
+    const countEl = card.querySelector('[data-index-count]');
+    if (countEl) countEl.textContent = `${filesCount.toLocaleString()} files`;
+    const pctEl = card.querySelector('[data-index-pct]');
+    if (pctEl) pctEl.textContent = determinate ? `${pct}%` : 'Working…';
+    const track = card.querySelector('.index-progress-track');
+    const bar = card.querySelector('[data-index-bar]');
+    if (track) track.classList.toggle('indeterminate', !determinate);
+    if (bar) bar.style.width = `${determinate ? pct : 35}%`;
+  }
+
+  const updateTree = () => {
+    treePatchTimers.delete(tab.id);
+    if (state.activeId !== tab.id) return;
+    const tree = document.querySelector(`[data-file-tree="${CSS.escape(tab.id)}"]`);
+    if (!tree) return;
+    tree.innerHTML = archiveTreeHtml(tab);
+    tree.querySelectorAll('[data-partial="true"]').forEach(box => box.indeterminate = true);
+    const summarySpan = document.querySelector('.selection-summary > span');
+    if (summarySpan) {
+      const selected = state.selections.get(tab.id) || new Set();
+      if (!selected.size) {
+        const total = tab.archive.entries.filter(entry => entry.kind === 'file').reduce((sum, entry) => sum + Number(entry.size), 0);
+        summarySpan.textContent = `${bytes(total)} unpacked`;
+      }
+    }
+  };
+
+  if (flushTree) {
+    clearTreeTimer(tab.id);
+    updateTree();
+  } else if (!treePatchTimers.has(tab.id)) {
+    treePatchTimers.set(tab.id, setTimeout(updateTree, 150));
+  }
+}
+
+function handleIndexProgress(payload) {
+  const tab = state.tabs.find(item => item.indexRequestId && item.indexRequestId === payload.requestId);
+  if (!tab || !tab.archive) return;
+
+  const prev = tab.indexProgress || { phase: 'connecting', progress: null, bytesUsed: 0, entriesFound: 0 };
+  tab.indexProgress = {
+    phase: payload.phase || prev.phase,
+    bytesUsed: Number(payload.bytesUsed ?? prev.bytesUsed),
+    progress: typeof payload.progress === 'number' ? payload.progress : prev.progress,
+    entriesFound: Number(payload.entriesFound ?? prev.entriesFound)
+  };
+  tab.archive.bytesUsed = tab.indexProgress.bytesUsed;
+  if (payload.totalSize) tab.archive.totalSize = payload.totalSize;
+  if (payload.format) tab.archive.format = payload.format;
+  if (payload.version) tab.archive.version = payload.version;
+  if (payload.name) {
+    tab.archive.name = payload.name;
+    tab.title = payload.name;
+  }
+  const hasNewEntries = Array.isArray(payload.newEntries) && payload.newEntries.length > 0;
+  if (hasNewEntries) {
+    tab.archive.entries.push(...payload.newEntries);
+  }
+  patchArchiveProgressDom(tab, payload.phase === 'done');
+}
+
 async function importRemote() {
   const tab = activeTab();
-  if (!tab) return;
-  const input = $('#archive-url')?.value || ''; const headers = $('#custom-headers')?.value || '';
-  state.importBusy = true; render();
+  if (!tab || tab.indexing) return;
+  const input = $('#archive-url')?.value || '';
+  const headers = $('#custom-headers')?.value || '';
+  if (!input.trim()) return;
+
+  const requestId = id();
+  const initialName = extractInitialName(input);
+  state.importDrafts.set(tab.id, { input, headers });
+  tab.type = 'archive';
+  tab.indexing = true;
+  tab.indexRequestId = requestId;
+  tab.title = initialName;
+  tab.archive = {
+    id: null,
+    name: initialName,
+    sourceLabel: initialName,
+    sourceType: 'remote',
+    format: '',
+    version: 'INDEXING',
+    totalSize: 0,
+    rangeSupported: false,
+    entries: [],
+    warning: null,
+    bytesUsed: 0
+  };
+  tab.indexProgress = {
+    phase: 'connecting',
+    bytesUsed: 0,
+    progress: null,
+    entriesFound: 0
+  };
+  state.selections.set(tab.id, new Set());
+  state.filters.set(tab.id, '');
+  state.collapsed.set(tab.id, new Set());
+  render();
+
   try {
-    const archive = await invoke('import_archive', { request: { input, headers } });
-    if (state.tabs.includes(tab)) {
-      tab.type = 'archive'; tab.title = archive.name; tab.archive = archive;
-      state.selections.set(tab.id, new Set()); state.filters.set(tab.id, ''); state.collapsed.set(tab.id, new Set()); state.importDrafts.delete(tab.id);
+    const archive = await invoke('import_archive', { request: { input, headers, requestId } });
+    clearTreeTimer(tab.id);
+    if (state.tabs.includes(tab) && tab.indexRequestId === requestId) {
+      tab.indexing = false;
+      tab.archive = archive;
+      tab.title = archive.name;
+      delete tab.indexProgress;
+      delete tab.indexRequestId;
+      state.importDrafts.delete(tab.id);
+      if (state.activeId === tab.id) {
+        render();
+      } else {
+        patchArchiveProgressDom(tab);
+      }
+      const fileCount = archive.entries.filter(entry => entry.kind === 'file').length;
+      toast(`${fileCount.toLocaleString()} files indexed — ${bytes(archive.bytesUsed)} used.`, 'success');
     }
-    state.importBusy = false; render(); toast(`${archive.entries.filter(entry => entry.kind === 'file').length.toLocaleString()} files indexed — no file data downloaded.`, 'success');
-  } catch (error) { state.importBusy = false; render(); toast(String(error), 'error'); }
+  } catch (error) {
+    clearTreeTimer(tab.id);
+    if (state.tabs.includes(tab) && tab.indexRequestId === requestId) {
+      tab.type = 'new';
+      tab.title = 'New tab';
+      tab.indexing = false;
+      delete tab.archive;
+      delete tab.indexProgress;
+      delete tab.indexRequestId;
+      render();
+      toast(String(error), 'error');
+    }
+  }
 }
+
 async function importLocal() {
   const tab = activeTab();
-  if (!tab) return;
+  if (!tab || tab.indexing) return;
   try {
     const path = await invoke('select_local_archive'); if (!path) return;
-    state.importBusy = true; render(); const archive = await invoke('import_local_archive', { path });
-    if (state.tabs.includes(tab)) {
-      tab.type = 'archive'; tab.title = archive.name; tab.archive = archive;
-      state.selections.set(tab.id, new Set()); state.filters.set(tab.id, ''); state.collapsed.set(tab.id, new Set()); state.importDrafts.delete(tab.id);
+    tab.indexing = true;
+    try {
+      const archive = await invoke('import_local_archive', { path });
+      if (state.tabs.includes(tab)) {
+        tab.type = 'archive'; tab.title = archive.name; tab.archive = archive; tab.indexing = false;
+        state.selections.set(tab.id, new Set()); state.filters.set(tab.id, ''); state.collapsed.set(tab.id, new Set()); state.importDrafts.delete(tab.id);
+      }
+      render();
+      toast(`Local archive indexed: ${archive.name}`, 'success');
+    } catch (error) {
+      tab.indexing = false;
+      render();
+      toast(String(error), 'error');
     }
-    state.importBusy = false; render();
-    toast(`Local archive indexed: ${archive.name}`, 'success');
-  } catch (error) { state.importBusy = false; render(); toast(String(error), 'error'); }
+  } catch (error) { toast(String(error), 'error'); }
 }
 async function queueSelection(tabId) {
   const tab = archiveTab(tabId); const paths = [...(state.selections.get(tabId) || [])];
@@ -380,6 +606,7 @@ async function boot() {
   try { state.settings = await invoke('get_settings'); } catch { /* browser preview fallback */ }
   try { await refreshLibrary(); } catch { /* browser preview fallback */ }
   try { await listen('download-progress', event => { const item = event.payload; const index = state.downloads.findIndex(record => record.id === item.id); if (index >= 0) state.downloads[index] = item; else state.downloads.push(item); if (activeTab()?.type === 'library') render(); }); } catch { /* browser preview fallback */ }
+  try { await listen('index-progress', event => handleIndexProgress(event.payload)); } catch { /* browser preview fallback */ }
   render();
 }
 boot();

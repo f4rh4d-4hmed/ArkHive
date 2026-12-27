@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, Arc},
     time::{Duration, Instant},
 };
 
@@ -11,7 +11,7 @@ use reqwest::{header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, RANG
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use thiserror::Error;
-use tokio::{io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt}, sync::{Mutex, RwLock}};
+use tokio::{io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt}, sync::{Mutex, RwLock}, task::JoinSet};
 use uuid::Uuid;
 
 const RAR5_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
@@ -22,6 +22,12 @@ const ZIP64_EOCD: &[u8] = b"PK\x06\x06";
 const ZIP_CENTRAL: &[u8] = b"PK\x01\x02";
 const ZIP_LOCAL: &[u8] = b"PK\x03\x04";
 const MAX_HEADER: usize = 2 * 1024 * 1024;
+const INDEX_CONNECTIONS: usize = 8;
+const PARALLEL_CD_THRESHOLD: u64 = 256 * 1024;
+const ZIP_TAIL_FAST: u64 = 65_558;
+const ZIP_TAIL_FALLBACK: u64 = 131_072;
+const INDEX_EMIT_INTERVAL_MS: u64 = 110;
+const INDEX_ENTRY_BATCH: usize = 160;
 
 type Result<T> = std::result::Result<T, ArkError>;
 
@@ -69,6 +75,100 @@ struct ArchiveInfo {
     range_supported: bool,
     entries: Vec<ArchiveEntry>,
     warning: Option<String>,
+    bytes_used: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexProgressEvent {
+    request_id: String,
+    phase: String,
+    name: Option<String>,
+    format: Option<String>,
+    version: Option<String>,
+    total_size: u64,
+    bytes_used: u64,
+    progress: Option<f64>,
+    entries_found: u64,
+    new_entries: Vec<ArchiveEntry>,
+    warning: Option<String>,
+}
+
+#[derive(Clone)]
+struct IndexTracker {
+    request_id: String,
+    app: AppHandle,
+    bytes_used: Arc<AtomicU64>,
+    total_size: Arc<AtomicU64>,
+    entries_found: Arc<AtomicU64>,
+    last_emit_ms: Arc<AtomicU64>,
+    started: Instant,
+}
+
+impl IndexTracker {
+    fn new(request_id: String, app: AppHandle) -> Self {
+        Self {
+            request_id,
+            app,
+            bytes_used: Arc::new(AtomicU64::new(0)),
+            total_size: Arc::new(AtomicU64::new(0)),
+            entries_found: Arc::new(AtomicU64::new(0)),
+            last_emit_ms: Arc::new(AtomicU64::new(0)),
+            started: Instant::now(),
+        }
+    }
+
+    fn bytes_used(&self) -> u64 {
+        self.bytes_used.load(Ordering::Relaxed)
+    }
+
+    fn add_bytes(&self, n: u64) {
+        self.bytes_used.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn set_total_size(&self, size: u64) {
+        self.total_size.store(size, Ordering::Relaxed);
+    }
+
+    fn add_entries(&self, count: u64) -> u64 {
+        self.entries_found.fetch_add(count, Ordering::Relaxed) + count
+    }
+
+    fn should_emit_now(&self) -> bool {
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.last_emit_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= INDEX_EMIT_INTERVAL_MS {
+            self.last_emit_ms.store(now, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit(&self, phase: &str, name: Option<String>, format: Option<String>, version: Option<String>, progress: Option<f64>, new_entries: Vec<ArchiveEntry>, warning: Option<String>) {
+        let now = self.started.elapsed().as_millis() as u64;
+        self.last_emit_ms.store(now, Ordering::Relaxed);
+        let event = IndexProgressEvent {
+            request_id: self.request_id.clone(),
+            phase: phase.to_string(),
+            name,
+            format,
+            version,
+            total_size: self.total_size.load(Ordering::Relaxed),
+            bytes_used: self.bytes_used.load(Ordering::Relaxed),
+            progress,
+            entries_found: self.entries_found.load(Ordering::Relaxed),
+            new_entries,
+            warning,
+        };
+        let _ = self.app.emit("index-progress", event);
+    }
+
+    fn emit_throttled_bytes(&self, phase: &str, progress: Option<f64>) {
+        if self.should_emit_now() {
+            self.emit(phase, None, None, None, progress, vec![], None);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -98,6 +198,7 @@ struct Probe {
     size: u64,
     range_supported: bool,
     label: String,
+    first_byte: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +206,8 @@ struct Probe {
 struct ImportRequest {
     input: String,
     headers: String,
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -221,6 +324,8 @@ impl HttpSource {
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         let mut builder = Client::builder()
             .default_headers(headers)
+            .pool_max_idle_per_host(INDEX_CONNECTIONS * 2)
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::limited(8))
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(90));
@@ -238,20 +343,19 @@ impl HttpSource {
 }
 
 impl ArchiveSource {
-    async fn probe(&self) -> Result<Probe> {
+    async fn probe(&self, tracker: Option<&IndexTracker>) -> Result<Probe> {
         match self {
             Self::Local(path) => {
                 let meta = tokio::fs::metadata(path).await?;
-                Ok(Probe { size: meta.len(), range_supported: true, label: path.file_name().unwrap_or_default().to_string_lossy().to_string() })
+                Ok(Probe {
+                    size: meta.len(),
+                    range_supported: true,
+                    label: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                    first_byte: None,
+                })
             }
             Self::Http(source) => {
                 let client = source.client()?;
-                let mut size = 0;
-                if let Ok(head) = client.head(&source.url).send().await {
-                    if head.status().is_success() {
-                        size = head.content_length().unwrap_or(0);
-                    }
-                }
                 let response = client.get(&source.url).header(RANGE, "bytes=0-0").send().await?;
                 if response.status() != StatusCode::PARTIAL_CONTENT {
                     let status = response.status();
@@ -264,17 +368,25 @@ impl ArchiveSource {
                     .ok_or_else(|| ArkError::Message("server sent 206 but omitted Content-Range".into()))?;
                 let (_, _, found_size) = parse_content_range(range)?;
                 if found_size == 0 { return Err(ArkError::Message("server did not reveal archive size".into())); }
-                if size != 0 && size != found_size { return Err(ArkError::Message("archive size changed between HEAD and range probe".into())); }
+                let body = response.bytes().await?;
+                if let Some(t) = tracker {
+                    t.add_bytes(body.len() as u64);
+                }
                 Ok(Probe {
                     size: found_size,
                     range_supported: true,
                     label: url_name(&source.url),
+                    first_byte: body.first().copied(),
                 })
             }
         }
     }
 
     async fn read_range(&self, start: u64, len: usize) -> Result<Vec<u8>> {
+        self.read_range_tracked(start, len, None, None).await
+    }
+
+    async fn read_range_tracked(&self, start: u64, len: usize, tracker: Option<&IndexTracker>, phase: Option<&str>) -> Result<Vec<u8>> {
         if len == 0 { return Ok(vec![]); }
         match self {
             Self::Local(path) => {
@@ -286,7 +398,7 @@ impl ArchiveSource {
             }
             Self::Http(source) => {
                 let end = start.checked_add(len as u64 - 1).ok_or_else(|| ArkError::Message("range overflow".into()))?;
-                let response = source.client()?.get(&source.url).header(RANGE, format!("bytes={start}-{end}")).send().await?;
+                let mut response = source.client()?.get(&source.url).header(RANGE, format!("bytes={start}-{end}")).send().await?;
                 if response.status() != StatusCode::PARTIAL_CONTENT {
                     return Err(ArkError::Message(format!("server returned HTTP {} for byte range {start}-{end}", response.status())));
                 }
@@ -294,11 +406,46 @@ impl ArchiveSource {
                     .ok_or_else(|| ArkError::Message("range response omitted Content-Range".into()))?;
                 let (got_start, _, _) = parse_content_range(actual)?;
                 if got_start != start { return Err(ArkError::Message("server returned a mismatched Content-Range".into())); }
-                let bytes = response.bytes().await?.to_vec();
+                let mut bytes = Vec::with_capacity(len);
+                while let Some(chunk) = response.chunk().await? {
+                    let n = chunk.len() as u64;
+                    if let Some(t) = tracker {
+                        t.add_bytes(n);
+                        if let Some(p) = phase {
+                            t.emit_throttled_bytes(p, None);
+                        }
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
                 if bytes.len() != len { return Err(ArkError::Message(format!("truncated range response (wanted {len} bytes, got {})", bytes.len()))); }
                 Ok(bytes)
             }
         }
+    }
+
+    async fn read_range_with_retry(&self, start: u64, len: usize, tracker: Option<&IndexTracker>, phase: Option<&str>) -> Result<Vec<u8>> {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.read_range_tracked(start, len, tracker, phase).await {
+                Ok(data) => return Ok(data),
+                Err(err) => {
+                    let msg = err.to_string();
+                    let retryable = matches!(err, ArkError::Http(_))
+                        || msg.contains("HTTP 429")
+                        || msg.contains("HTTP 500")
+                        || msg.contains("HTTP 502")
+                        || msg.contains("HTTP 503")
+                        || msg.contains("HTTP 504")
+                        || msg.contains("truncated range response");
+                    last_err = Some(err);
+                    if !retryable || attempt == 2 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ArkError::Message("range request failed".into())))
     }
 
     fn with_client(&self) -> Result<Self> {
@@ -331,9 +478,248 @@ fn parse_content_range(value: &str) -> Result<(u64, u64, u64)> {
     Ok((start, end, total))
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                let b = ((h << 4) | l) as u8;
+                if b >= 0x20 && b != 0x7f {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
 fn url_name(url: &str) -> String {
-    url.split('?').next().unwrap_or(url).rsplit('/').next().filter(|s| !s.is_empty())
-        .unwrap_or("remote-archive").to_string()
+    let clean = url.split('#').next().unwrap_or(url).split('?').next().unwrap_or(url);
+    let last = clean.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("remote-archive");
+    let decoded = percent_decode(last);
+    if decoded.trim().is_empty() { last.to_string() } else { decoded }
+}
+
+fn strip_archive_ext(name: &str) -> (&str, bool) {
+    let lower = name.to_ascii_lowercase();
+    for ext in [".tar.gz", ".zip", ".rar", ".7z", ".z01", ".tgz"] {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            return (&name[..name.len() - ext.len()], true);
+        }
+    }
+    (name, false)
+}
+
+fn strip_file_ext(name: &str) -> &str {
+    if let Some(dot) = name.rfind('.') {
+        if dot > 0 && dot < name.len() - 1 {
+            let ext_len = name.len() - dot - 1;
+            if ext_len <= 10 && name[dot + 1..].chars().all(|c| c.is_ascii_alphanumeric()) {
+                return &name[..dot];
+            }
+        }
+    }
+    name
+}
+
+fn is_garbage_archive_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let (stem, has_ext) = strip_archive_ext(trimmed);
+    let stem = stem.trim();
+    if stem.is_empty() {
+        return true;
+    }
+    let lower = stem.to_ascii_lowercase();
+
+    const ALWAYS_GENERIC: &[&str] = &[
+        "download", "dl", "file", "get", "blob", "attachment", "remote-archive", "stream", "fetch",
+    ];
+    if ALWAYS_GENERIC.contains(&lower.as_str()) {
+        return true;
+    }
+    if !has_ext && matches!(lower.as_str(), "archive" | "content" | "data" | "raw" | "index" | "export" | "temp" | "tmp" | "bin") {
+        return true;
+    }
+
+    // UUID: 8-4-4-4-12 hex
+    let parts: Vec<&str> = stem.split('-').collect();
+    if parts.len() == 5
+        && parts[0].len() == 8 && parts[1].len() == 4 && parts[2].len() == 4
+        && parts[3].len() == 4 && parts[4].len() == 12
+        && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+
+    // Keep non-ASCII filenames as-is.
+    if stem.chars().any(|c| !c.is_ascii()) {
+        return false;
+    }
+
+    let has_sep = stem.chars().any(|c| matches!(c, ' ' | '_' | '-' | '.'));
+    let alnum: Vec<char> = stem.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if alnum.is_empty() {
+        return true;
+    }
+    if has_sep {
+        return stem.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '_' | '-' | '.'));
+    }
+
+    let len = stem.len();
+    let digits = alnum.iter().filter(|c| c.is_ascii_digit()).count();
+    let uppers = alnum.iter().filter(|c| c.is_ascii_uppercase()).count();
+    let lowers = alnum.iter().filter(|c| c.is_ascii_lowercase()).count();
+    let letters = uppers + lowers;
+
+    if letters == 0 {
+        return len >= 4 || !has_ext;
+    }
+
+    let all_hex = alnum.iter().all(|c| c.is_ascii_hexdigit());
+    if all_hex && digits > 0 && ((has_ext && len >= 12) || (!has_ext && len >= 6)) {
+        return true;
+    }
+
+    let chars: Vec<char> = stem.chars().collect();
+    let mut case_transitions = 0usize;
+    let mut class_transitions = 0usize;
+    let mut cur_upper_run = 0usize;
+    let mut has_upper_cluster_before_lower = false;
+
+    for (idx, &c) in chars.iter().enumerate() {
+        if c.is_ascii_uppercase() {
+            cur_upper_run += 1;
+        } else {
+            if c.is_ascii_lowercase() && cur_upper_run >= 2 && idx >= cur_upper_run {
+                let run_start = idx - cur_upper_run;
+                if run_start > 0 {
+                    has_upper_cluster_before_lower = true;
+                }
+            }
+            cur_upper_run = 0;
+        }
+        if idx > 0 {
+            let prev = chars[idx - 1];
+            if (prev.is_ascii_lowercase() && c.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase() && c.is_ascii_lowercase())
+            {
+                case_transitions += 1;
+            }
+            if prev.is_ascii_alphabetic() != c.is_ascii_alphabetic() {
+                class_transitions += 1;
+            }
+        }
+    }
+
+    // Internal uppercase cluster inside lowercase word, e.g. "iwIGuufwu".
+    if has_upper_cluster_before_lower {
+        return true;
+    }
+
+    // Interleaved letters and digits, e.g. "xK9pQm2R", "dQw4w9WgXcQ", "a1b2c3d4".
+    if class_transitions >= 2 && len >= 6 {
+        return true;
+    }
+
+    // Random mixed-case switching.
+    if case_transitions >= 4 && uppers >= 2 && lowers >= 2 {
+        return true;
+    }
+
+    // Extensionless random base62-like IDs starting lowercase with mixed case or digits.
+    if !has_ext && chars[0].is_ascii_lowercase() && case_transitions >= 2 && len >= 6 {
+        return true;
+    }
+    if !has_ext && uppers > 0 && lowers > 0 && digits > 0 && len >= 5 {
+        return true;
+    }
+    if !has_ext && chars[0].is_ascii_lowercase() && uppers >= 2 {
+        return true;
+    }
+
+    // Vowel ratio check for random consonant strings (skip short all-caps acronyms).
+    let vowels = chars
+        .iter()
+        .filter(|c| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y'))
+        .count();
+    let is_all_upper = lowers == 0;
+    if !is_all_upper || len >= 8 {
+        if vowels == 0 && letters >= 5 {
+            return true;
+        }
+        if letters >= 9 && (vowels as f64 / letters as f64) < 0.16 {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn infer_name_from_entries(entries: &[ArchiveEntry]) -> Option<String> {
+    let mut folder_sizes: HashMap<String, u64> = HashMap::new();
+    let mut folder_counts: HashMap<String, u64> = HashMap::new();
+    let mut top_files: Vec<(String, u64)> = Vec::new();
+
+    for entry in entries {
+        if entry.kind != "file" {
+            continue;
+        }
+        let parts: Vec<&str> = entry.path.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let first = parts[0];
+        let lower_first = first.to_ascii_lowercase();
+        if matches!(lower_first.as_str(), "__macosx" | ".ds_store" | "thumbs.db" | "desktop.ini") {
+            continue;
+        }
+        if parts.len() > 1 {
+            *folder_sizes.entry(first.to_string()).or_insert(0) += entry.size;
+            *folder_counts.entry(first.to_string()).or_insert(0) += 1;
+        } else {
+            top_files.push((first.to_string(), entry.size));
+        }
+    }
+
+    let best_folder = folder_sizes
+        .iter()
+        .max_by_key(|(name, size)| {
+            let count = folder_counts.get(*name).copied().unwrap_or(0);
+            (**size, count)
+        })
+        .map(|(name, size)| (name.clone(), *size, folder_counts.get(name).copied().unwrap_or(0)));
+
+    let best_file = top_files
+        .iter()
+        .max_by_key(|(_, size)| *size)
+        .map(|(name, size)| (name.clone(), *size));
+
+    let chosen = match (best_folder, best_file) {
+        (Some((folder_name, f_size, f_count)), Some((file_name, file_size))) => {
+            if f_size >= file_size || (f_size == 0 && file_size == 0 && f_count >= 1) {
+                folder_name
+            } else {
+                strip_file_ext(&file_name).to_string()
+            }
+        }
+        (Some((folder_name, _, _)), None) => folder_name,
+        (None, Some((file_name, _))) => strip_file_ext(&file_name).to_string(),
+        (None, None) => return None,
+    };
+
+    let cleaned = chosen.trim().to_string();
+    if cleaned.is_empty() { None } else { Some(cleaned) }
 }
 
 fn parse_headers(text: &str) -> Result<Vec<(String, String)>> {
@@ -472,17 +858,101 @@ fn zip_method_name(method: u16) -> &'static str {
     match method { 0 => "Stored", 8 => "Deflate", 12 => "BZip2", 14 => "LZMA", 93 => "Zstandard", 99 => "AES", _ => "Other" }
 }
 
-async fn index_zip(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<ArchiveEntry>, String, Option<String>)> {
-    let tail_len = probe.size.min(131_072) as usize;
-    if tail_len < 22 { return Err(ArkError::Message("archive is too small to be a ZIP file".into())); }
-    let tail_offset = probe.size - tail_len as u64;
-    let tail = source.read_range(tail_offset, tail_len).await?;
-    let mut eocd = None;
+fn parse_zip_cd_entry(cd: &[u8], pos: usize, shift: u64) -> Result<Option<(ArchiveEntry, usize)>> {
+    if pos + 46 > cd.len() {
+        return Ok(None);
+    }
+    if &cd[pos..pos + 4] != ZIP_CENTRAL {
+        return Err(ArkError::Message("invalid ZIP central directory entry".into()));
+    }
+    let flags = le_u16(cd, pos + 8)?;
+    let mut method = le_u16(cd, pos + 10)?;
+    let crc = le_u32(cd, pos + 16)?;
+    let mut packed = le_u32(cd, pos + 20)? as u64;
+    let mut unpacked = le_u32(cd, pos + 24)? as u64;
+    let name_len = le_u16(cd, pos + 28)? as usize;
+    let extra_len = le_u16(cd, pos + 30)? as usize;
+    let comment_len = le_u16(cd, pos + 32)? as usize;
+    let disk_start = le_u16(cd, pos + 34)?;
+    let mut local_offset = le_u32(cd, pos + 42)? as u64;
+    let entry_len = 46 + name_len + extra_len + comment_len;
+    if pos + entry_len > cd.len() {
+        return Ok(None);
+    }
+    if disk_start != 0 {
+        return Err(ArkError::Message("split ZIP entries are not supported".into()));
+    }
+    let raw_name = &cd[pos + 46..pos + 46 + name_len];
+    let mut name = String::from_utf8_lossy(raw_name).to_string();
+    let extra = &cd[pos + 46 + name_len..pos + 46 + name_len + extra_len];
+    let mut p = 0usize;
+    while p + 4 <= extra.len() {
+        let id = le_u16(extra, p)?;
+        let n = le_u16(extra, p + 2)? as usize;
+        p += 4;
+        if p + n > extra.len() { break; }
+        let data = &extra[p..p + n];
+        if id == 1 {
+            let mut q = 0usize;
+            if unpacked == u32::MAX as u64 && q + 8 <= data.len() { unpacked = le_u64(data, q)?; q += 8; }
+            if packed == u32::MAX as u64 && q + 8 <= data.len() { packed = le_u64(data, q)?; q += 8; }
+            if local_offset == u32::MAX as u64 && q + 8 <= data.len() { local_offset = le_u64(data, q)?; }
+        } else if id == 0x7075 && n > 5 && data[0] == 1 {
+            name = String::from_utf8_lossy(&data[5..]).to_string();
+        }
+        p += n;
+    }
+    let path = clean_entry_path(&name);
+    let kind = if name.ends_with('/') { "folder" } else { "file" };
+    let encrypted = flags & 1 != 0;
+    if method == 99 { method = 99; }
+    // Defer reading each entry's local file header until download time so
+    // remote indexing does not issue one HTTP request per entry.
+    Ok(Some((
+        ArchiveEntry {
+            path,
+            kind: kind.into(),
+            size: unpacked,
+            packed_size: packed,
+            method: zip_method_name(method).into(),
+            method_code: method,
+            header_offset: local_offset + shift,
+            header_size: 0,
+            data_offset: 0,
+            encrypted,
+            crc32: Some(crc),
+        },
+        entry_len,
+    )))
+}
+
+fn find_zip_eocd(tail: &[u8]) -> Result<Option<usize>> {
+    if tail.len() < 22 { return Ok(None); }
     for i in (0..=tail.len() - 22).rev() {
         if &tail[i..i + 4] == ZIP_EOCD {
-            let comment_len = le_u16(&tail, i + 20)? as usize;
-            if i + 22 + comment_len <= tail.len() { eocd = Some(i); break; }
+            let comment_len = le_u16(tail, i + 20)? as usize;
+            if i + 22 + comment_len <= tail.len() {
+                return Ok(Some(i));
+            }
         }
+    }
+    Ok(None)
+}
+
+async fn index_zip(source: &ArchiveSource, probe: &Probe, tracker: Option<&IndexTracker>) -> Result<(Vec<ArchiveEntry>, String, Option<String>)> {
+    if probe.size < 22 { return Err(ArkError::Message("archive is too small to be a ZIP file".into())); }
+    if let Some(t) = tracker {
+        t.emit("header", None, Some("ZIP".into()), None, None, vec![], None);
+    }
+    let first_len = probe.size.min(ZIP_TAIL_FAST) as usize;
+    let mut tail_offset = probe.size - first_len as u64;
+    let mut tail = source.read_range_tracked(tail_offset, first_len, tracker, Some("header")).await?;
+    let mut eocd = find_zip_eocd(&tail)?;
+    if eocd.is_none() && probe.size > ZIP_TAIL_FAST {
+        let fallback_len = probe.size.min(ZIP_TAIL_FALLBACK) as usize;
+        tail_offset = probe.size - fallback_len as u64;
+        tail = source.read_range_tracked(tail_offset, fallback_len, tracker, Some("header")).await?;
+        eocd = find_zip_eocd(&tail)?;
     }
     let i = eocd.ok_or_else(|| ArkError::Message("ZIP end-of-central-directory is missing or damaged".into()))?;
     let disk = le_u16(&tail, i + 4)?;
@@ -496,7 +966,7 @@ async fn index_zip(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<Archive
     if (&tail[i.saturating_sub(20)..i]).starts_with(ZIP64_LOCATOR) || entries_count == 0xffff || cd_size == 0xffff_ffff || cd_offset == 0xffff_ffff {
         if i < 20 || &tail[i - 20..i - 16] != ZIP64_LOCATOR { return Err(ArkError::Message("ZIP64 locator is missing".into())); }
         let z64_offset = le_u64(&tail, i - 12)?;
-        let z = source.read_range(z64_offset, 56).await?;
+        let z = source.read_range_tracked(z64_offset, 56, tracker, Some("header")).await?;
         if z.len() < 56 || &z[0..4] != ZIP64_EOCD { return Err(ArkError::Message("ZIP64 end record is missing or damaged".into())); }
         if le_u32(&z, 16)? != 0 || le_u32(&z, 20)? != 0 { return Err(ArkError::Message("split ZIP64 archives are not supported".into())); }
         entries_count = le_u64(&z, 32)?;
@@ -510,52 +980,151 @@ async fn index_zip(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<Archive
     let shift = anchor.checked_sub(cd_size).and_then(|v| v.checked_sub(cd_offset)).unwrap_or(0);
     let cd_start = cd_offset.checked_add(shift).ok_or_else(|| ArkError::Message("ZIP central-directory offset overflow".into()))?;
     if cd_start + cd_size > probe.size { return Err(ArkError::Message("ZIP central directory points outside the archive".into())); }
-    let cd = source.read_range(cd_start, cd_size as usize).await?;
-    let mut pos = 0usize;
-    let mut entries = Vec::new();
-    while pos + 46 <= cd.len() && entries.len() < entries_count as usize {
-        if &cd[pos..pos + 4] != ZIP_CENTRAL { return Err(ArkError::Message("invalid ZIP central directory entry".into())); }
-        let flags = le_u16(&cd, pos + 8)?;
-        let mut method = le_u16(&cd, pos + 10)?;
-        let crc = le_u32(&cd, pos + 16)?;
-        let mut packed = le_u32(&cd, pos + 20)? as u64;
-        let mut unpacked = le_u32(&cd, pos + 24)? as u64;
-        let name_len = le_u16(&cd, pos + 28)? as usize;
-        let extra_len = le_u16(&cd, pos + 30)? as usize;
-        let comment_len = le_u16(&cd, pos + 32)? as usize;
-        let disk_start = le_u16(&cd, pos + 34)?;
-        let mut local_offset = le_u32(&cd, pos + 42)? as u64;
-        let end = pos + 46 + name_len + extra_len + comment_len;
-        if end > cd.len() { return Err(ArkError::Message("truncated ZIP central directory entry".into())); }
-        if disk_start != 0 { return Err(ArkError::Message("split ZIP entries are not supported".into())); }
-        let raw_name = &cd[pos + 46..pos + 46 + name_len];
-        let mut name = String::from_utf8_lossy(raw_name).to_string();
-        let extra = &cd[pos + 46 + name_len..pos + 46 + name_len + extra_len];
-        let mut p = 0usize;
-        while p + 4 <= extra.len() {
-            let id = le_u16(extra, p)?;
-            let n = le_u16(extra, p + 2)? as usize;
-            p += 4;
-            if p + n > extra.len() { break; }
-            let data = &extra[p..p + n];
-            if id == 1 {
-                let mut q = 0usize;
-                if unpacked == u32::MAX as u64 && q + 8 <= data.len() { unpacked = le_u64(data, q)?; q += 8; }
-                if packed == u32::MAX as u64 && q + 8 <= data.len() { packed = le_u64(data, q)?; q += 8; }
-                if local_offset == u32::MAX as u64 && q + 8 <= data.len() { local_offset = le_u64(data, q)?; }
-            } else if id == 0x7075 && n > 5 && data[0] == 1 { name = String::from_utf8_lossy(&data[5..]).to_string(); }
-            p += n;
-        }
-        let path = clean_entry_path(&name);
-        let kind = if name.ends_with('/') { "folder" } else { "file" };
-        let encrypted = flags & 1 != 0;
-        if method == 99 { method = 99; }
-        // Defer reading each entry's local file header until download time so
-        // remote indexing does not issue one HTTP request per entry.
-        entries.push(ArchiveEntry { path, kind: kind.into(), size: unpacked, packed_size: packed, method: zip_method_name(method).into(), method_code: method, header_offset: local_offset + shift, header_size: 0, data_offset: 0, encrypted, crc32: Some(crc) });
-        pos = end;
+
+    if let Some(t) = tracker {
+        t.emit("indexing", None, Some("ZIP".into()), Some(version.clone()), Some(0.0), vec![], None);
     }
-    let warning = if entries.len() as u64 != entries_count { Some(format!("central directory advertises {entries_count} entries, but {} were readable", entries.len())) } else { None };
+
+    let mut entries = Vec::with_capacity(entries_count.min(200_000) as usize);
+    let use_parallel = matches!(source, ArchiveSource::Http(_)) && cd_size > PARALLEL_CD_THRESHOLD;
+
+    if use_parallel {
+        let chunk_size = (cd_size / INDEX_CONNECTIONS as u64).clamp(256 * 1024, 2 * 1024 * 1024);
+        let mut ranges: Vec<(usize, u64, usize)> = Vec::new();
+        let mut off = 0u64;
+        let mut idx = 0usize;
+        while off < cd_size {
+            let len = (cd_size - off).min(chunk_size) as usize;
+            ranges.push((idx, cd_start + off, len));
+            off += len as u64;
+            idx += 1;
+        }
+        let mut next_to_spawn = 0usize;
+        let mut join_set: JoinSet<Result<(usize, Vec<u8>)>> = JoinSet::new();
+        let mut completed: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut next_to_parse = 0usize;
+        let mut bytes_parsed = 0u64;
+        let mut pending = Vec::<u8>::new();
+        let mut pos = 0usize;
+        let mut batch = Vec::<ArchiveEntry>::new();
+
+        let spawn_one = |js: &mut JoinSet<Result<(usize, Vec<u8>)>>, r: (usize, u64, usize), src: ArchiveSource, tr: Option<IndexTracker>| {
+            js.spawn(async move {
+                let data = src.read_range_with_retry(r.1, r.2, tr.as_ref(), Some("indexing")).await?;
+                Ok((r.0, data))
+            });
+        };
+
+        while next_to_spawn < ranges.len() && join_set.len() < INDEX_CONNECTIONS {
+            spawn_one(&mut join_set, ranges[next_to_spawn], source.clone(), tracker.cloned());
+            next_to_spawn += 1;
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            let (chunk_idx, chunk_bytes) = match res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    join_set.abort_all();
+                    return Err(err);
+                }
+                Err(err) => {
+                    join_set.abort_all();
+                    return Err(ArkError::Message(format!("index task failed: {err}")));
+                }
+            };
+            completed.insert(chunk_idx, chunk_bytes);
+
+            while next_to_spawn < ranges.len() && join_set.len() < INDEX_CONNECTIONS {
+                spawn_one(&mut join_set, ranges[next_to_spawn], source.clone(), tracker.cloned());
+                next_to_spawn += 1;
+            }
+
+            while let Some(chunk) = completed.remove(&next_to_parse) {
+                bytes_parsed += chunk.len() as u64;
+                next_to_parse += 1;
+                pending.extend_from_slice(&chunk);
+
+                while entries.len() < entries_count as usize {
+                    match parse_zip_cd_entry(&pending, pos, shift) {
+                        Ok(Some((entry, consumed))) => {
+                            pos += consumed;
+                            if tracker.is_some() {
+                                batch.push(entry.clone());
+                            }
+                            entries.push(entry);
+                            if batch.len() >= INDEX_ENTRY_BATCH {
+                                if let Some(t) = tracker {
+                                    t.add_entries(batch.len() as u64);
+                                    let pct = ((bytes_parsed as f64 / cd_size as f64) * 100.0).clamp(0.0, 99.0);
+                                    t.emit("indexing", None, Some("ZIP".into()), Some(version.clone()), Some(pct), std::mem::take(&mut batch), None);
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            join_set.abort_all();
+                            return Err(err);
+                        }
+                    }
+                }
+
+                if pos > 0 {
+                    if pos == pending.len() {
+                        pending.clear();
+                        pos = 0;
+                    } else if pos >= 256 * 1024 {
+                        pending.drain(..pos);
+                        pos = 0;
+                    }
+                }
+            }
+
+            if let Some(t) = tracker {
+                if !batch.is_empty() {
+                    t.add_entries(batch.len() as u64);
+                    let pct = ((bytes_parsed as f64 / cd_size as f64) * 100.0).clamp(0.0, 99.0);
+                    t.emit("indexing", None, Some("ZIP".into()), Some(version.clone()), Some(pct), std::mem::take(&mut batch), None);
+                }
+            }
+        }
+
+        if entries.len() < entries_count as usize && pos < pending.len() {
+            return Err(ArkError::Message("truncated ZIP central directory entry".into()));
+        }
+    } else {
+        let cd = source.read_range_tracked(cd_start, cd_size as usize, tracker, Some("indexing")).await?;
+        let mut pos = 0usize;
+        let mut batch = Vec::<ArchiveEntry>::new();
+        while pos + 46 <= cd.len() && entries.len() < entries_count as usize {
+            let Some((entry, consumed)) = parse_zip_cd_entry(&cd, pos, shift)? else {
+                return Err(ArkError::Message("truncated ZIP central directory entry".into()));
+            };
+            pos += consumed;
+            if tracker.is_some() {
+                batch.push(entry.clone());
+            }
+            entries.push(entry);
+            if batch.len() >= INDEX_ENTRY_BATCH {
+                if let Some(t) = tracker {
+                    t.add_entries(batch.len() as u64);
+                    let pct = ((pos as f64 / cd.len().max(1) as f64) * 100.0).clamp(0.0, 99.0);
+                    t.emit("indexing", None, Some("ZIP".into()), Some(version.clone()), Some(pct), std::mem::take(&mut batch), None);
+                }
+            }
+        }
+        if let Some(t) = tracker {
+            if !batch.is_empty() {
+                t.add_entries(batch.len() as u64);
+                t.emit("indexing", None, Some("ZIP".into()), Some(version.clone()), Some(99.0), batch, None);
+            }
+        }
+    }
+
+    let warning = if entries.len() as u64 != entries_count {
+        Some(format!("central directory advertises {entries_count} entries, but {} were readable", entries.len()))
+    } else {
+        None
+    };
     Ok((entries, version, warning))
 }
 
@@ -630,13 +1199,29 @@ fn parse_rar_block(data: &[u8], offset: u64) -> Result<RarBlock> {
     Ok(RarBlock { kind, data_size, total_header: total as u64, entry, archive_flags })
 }
 
-async fn read_rar_block(source: &ArchiveSource, offset: u64, total: u64) -> Result<RarBlock> {
+struct RarCache {
+    start: u64,
+    data: Vec<u8>,
+}
+
+async fn read_rar_block_cached(source: &ArchiveSource, offset: u64, total: u64, cache: &mut RarCache, tracker: Option<&IndexTracker>) -> Result<RarBlock> {
+    if offset >= cache.start && offset < cache.start + cache.data.len() as u64 {
+        let rel = (offset - cache.start) as usize;
+        if let Ok(block) = parse_rar_block(&cache.data[rel..], offset) {
+            return Ok(block);
+        }
+    }
     let remaining = total - offset;
-    for cap in [512u64, 64 * 1024, MAX_HEADER as u64 + 16] {
+    for cap in [2048u64, 64 * 1024, MAX_HEADER as u64 + 16] {
         let len = remaining.min(cap) as usize;
-        let buf = source.read_range(offset, len).await?;
-        match parse_rar_block(&buf, offset) {
-            Ok(block) => return Ok(block),
+        let buf = source.read_range_tracked(offset, len, tracker, Some("indexing")).await?;
+        let parsed = parse_rar_block(&buf, offset);
+        match parsed {
+            Ok(block) => {
+                cache.start = offset;
+                cache.data = buf;
+                return Ok(block);
+            }
             Err(error) if error.to_string().contains("truncated") && (len as u64) < remaining && cap < MAX_HEADER as u64 + 16 => continue,
             Err(error) => return Err(error),
         }
@@ -644,14 +1229,19 @@ async fn read_rar_block(source: &ArchiveSource, offset: u64, total: u64) -> Resu
     Err(ArkError::Message("truncated RAR5 header block".into()))
 }
 
-async fn index_rar5(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<ArchiveEntry>, String, Option<String>, bool, u64)> {
+async fn index_rar5(source: &ArchiveSource, probe: &Probe, tracker: Option<&IndexTracker>) -> Result<(Vec<ArchiveEntry>, String, Option<String>, bool, u64)> {
     let mut offset = RAR5_SIGNATURE.len() as u64;
     let mut entries = Vec::new();
+    let mut batch = Vec::new();
     let mut solid = false;
     let mut warning = None;
     let mut main_end = None;
+    let mut cache = RarCache { start: 0, data: Vec::new() };
+    if let Some(t) = tracker {
+        t.emit("indexing", None, Some("RAR5".into()), Some("RAR5".into()), Some(0.0), vec![], None);
+    }
     while offset < probe.size {
-        let block = match read_rar_block(source, offset, probe.size).await {
+        let block = match read_rar_block_cached(source, offset, probe.size, &mut cache, tracker).await {
             Ok(block) => block,
             Err(e) => { warning = Some(format!("index stops at byte {offset}: {e}")); break; }
         };
@@ -663,42 +1253,88 @@ async fn index_rar5(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<Archiv
         }
         if block.kind == 4 { return Err(ArkError::Message("encrypted RAR5 archives are not supported".into())); }
         if let Some(entry) = block.entry {
-            if entry.kind != "service" { entries.push(entry); }
+            if entry.kind != "service" {
+                if tracker.is_some() {
+                    batch.push(entry.clone());
+                }
+                entries.push(entry);
+            }
         }
         let next = offset.checked_add(block.total_header).and_then(|v| v.checked_add(block.data_size));
         if let Some(next) = next { offset = next; } else { return Err(ArkError::Message("RAR5 offset overflow".into())); }
+        if let Some(t) = tracker {
+            if batch.len() >= 25 || (!batch.is_empty() && t.should_emit_now()) {
+                t.add_entries(batch.len() as u64);
+                let pct = ((offset as f64 / probe.size.max(1) as f64) * 100.0).clamp(0.0, 99.0);
+                t.emit("indexing", None, Some("RAR5".into()), Some("RAR5".into()), Some(pct), std::mem::take(&mut batch), None);
+            }
+        }
         if block.kind == 5 { break; }
+    }
+    if let Some(t) = tracker {
+        if !batch.is_empty() {
+            t.add_entries(batch.len() as u64);
+            t.emit("indexing", None, Some("RAR5".into()), Some("RAR5".into()), Some(99.0), batch, None);
+        }
     }
     let extra = if solid { Some("Solid RAR detected: selected files are extracted in source order when the local unrar tool is available.".into()) } else { warning };
     Ok((entries, "RAR5".into(), extra, solid, main_end.ok_or_else(|| ArkError::Message("RAR5 main header is missing".into()))?))
 }
 
-async fn build_index(source: &ArchiveSource) -> Result<ArchiveSession> {
+async fn build_index(source: &ArchiveSource, tracker: Option<&IndexTracker>) -> Result<ArchiveSession> {
     let source = source.with_client()?;
-    let probe = source.probe().await?;
+    if let Some(t) = tracker {
+        t.emit("connecting", None, None, None, None, vec![], None);
+    }
+    let probe = source.probe(tracker).await?;
+    if let Some(t) = tracker {
+        t.set_total_size(probe.size);
+        t.emit("header", None, None, None, None, vec![], None);
+    }
     if probe.size < 8 { return Err(ArkError::Message("archive is too small".into())); }
-    let head = source.read_range(0, probe.size.min(4096) as usize).await?;
-    let (format, version, entries, warning, solid, rar_main_end) = if head.starts_with(RAR5_SIGNATURE) {
-        let (entries, version, warning, solid, main_end) = index_rar5(&source, &probe).await?;
-        ("RAR5".into(), version, entries, warning, solid, Some(main_end))
-    } else if head.starts_with(RAR4_SIGNATURE) {
-        return Err(ArkError::Message("RAR4 and older archives are not supported; ArkHive requires RAR5".into()));
+    // Only fetch the leading 8 bytes when the first byte hints at a RAR signature,
+    // saving a full RTT and 4 KiB on ZIP archives.
+    let maybe_rar = match probe.first_byte {
+        Some(b) => b == b'R',
+        None => true,
+    };
+    let (format, version, entries, warning, solid, rar_main_end): (String, String, Vec<ArchiveEntry>, Option<String>, bool, Option<u64>) = if maybe_rar {
+        let head = source.read_range_tracked(0, probe.size.min(8) as usize, tracker, Some("header")).await?;
+        if head.starts_with(RAR5_SIGNATURE) {
+            let (entries, version, warning, solid, main_end) = index_rar5(&source, &probe, tracker).await?;
+            ("RAR5".into(), version, entries, warning, solid, Some(main_end))
+        } else if head.starts_with(RAR4_SIGNATURE) {
+            return Err(ArkError::Message("RAR4 and older archives are not supported; ArkHive requires RAR5".into()));
+        } else {
+            let (entries, version, warning) = index_zip(&source, &probe, tracker).await?;
+            ("ZIP".into(), version, entries, warning, false, None)
+        }
     } else {
-        let (entries, version, warning) = index_zip(&source, &probe).await?;
+        let (entries, version, warning) = index_zip(&source, &probe, tracker).await?;
         ("ZIP".into(), version, entries, warning, false, None)
     };
-    let (name, source_type) = match &source {
+    let (mut name, source_type) = match &source {
         ArchiveSource::Http(http) => (url_name(&http.url), "remote".to_string()),
         ArchiveSource::Local(path) => (path.file_name().unwrap_or_default().to_string_lossy().to_string(), "local".to_string()),
     };
-    let info = ArchiveInfo { id: Uuid::new_v4().to_string(), name, source_label: probe.label, source_type, format, version, total_size: probe.size, range_supported: probe.range_supported, entries, warning };
+    if source_type == "remote" && is_garbage_archive_name(&name) {
+        if let Some(inferred) = infer_name_from_entries(&entries) {
+            name = inferred;
+        }
+    }
+    let bytes_used = tracker.map(|t| t.bytes_used()).unwrap_or(0);
+    if let Some(t) = tracker {
+        t.emit("done", Some(name.clone()), Some(format.clone()), Some(version.clone()), Some(100.0), vec![], warning.clone());
+    }
+    let info = ArchiveInfo { id: Uuid::new_v4().to_string(), name, source_label: probe.label, source_type, format, version, total_size: probe.size, range_supported: probe.range_supported, entries, warning, bytes_used };
     Ok(ArchiveSession { info, source, is_solid_rar: solid, rar_main_end })
 }
 
 #[tauri::command]
-async fn import_archive(request: ImportRequest, state: State<'_, AppState>) -> std::result::Result<ArchiveInfo, String> {
+async fn import_archive(request: ImportRequest, app: AppHandle, state: State<'_, AppState>) -> std::result::Result<ArchiveInfo, String> {
     let source = parse_import(&request.input, &request.headers).map_err(|e| e.to_string())?;
-    let session = build_index(&source).await.map_err(|e| e.to_string())?;
+    let tracker = request.request_id.map(|request_id| IndexTracker::new(request_id, app));
+    let session = build_index(&source, tracker.as_ref()).await.map_err(|e| e.to_string())?;
     let info = session.info.clone();
     state.archives.write().await.insert(info.id.clone(), session);
     Ok(info)
@@ -714,7 +1350,7 @@ async fn select_local_archive() -> std::result::Result<Option<String>, String> {
 #[tauri::command]
 async fn import_local_archive(path: String, state: State<'_, AppState>) -> std::result::Result<ArchiveInfo, String> {
     let source = ArchiveSource::Local(PathBuf::from(path));
-    let session = build_index(&source).await.map_err(|e| e.to_string())?;
+    let session = build_index(&source, None).await.map_err(|e| e.to_string())?;
     let info = session.info.clone();
     state.archives.write().await.insert(info.id.clone(), session);
     Ok(info)
@@ -1027,4 +1663,161 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![import_archive, select_local_archive, import_local_archive, get_settings, save_settings, queue_downloads, get_library])
         .run(tauri::generate_context!())
         .expect("error while running ArkHive");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_file(path: &str, size: u64) -> ArchiveEntry {
+        ArchiveEntry {
+            path: path.into(),
+            kind: "file".into(),
+            size,
+            packed_size: size,
+            method: "Stored".into(),
+            method_code: 0,
+            header_offset: 0,
+            header_size: 0,
+            data_offset: 0,
+            encrypted: false,
+            crc32: None,
+        }
+    }
+
+    #[test]
+    fn detects_garbage_names() {
+        for bad in [
+            "iwIGuufwu",
+            "iwIGuufwu.zip",
+            "xK9pQm2R",
+            "xK9pQm2R.zip",
+            "dQw4w9WgXcQ",
+            "AbCdEfGh",
+            "uTbKxWzQp.zip",
+            "a1b2c3d4",
+            "kjsdhf83k",
+            "qwrtypzxc",
+            "f7c2a1b4-3d9e-4f1a-8b2c-1d3e5f7a9b0c",
+            "f7c2a1b4-3d9e-4f1a-8b2c-1d3e5f7a9b0c.zip",
+            "5f8b3c2a1d9e4b7c",
+            "5f8b3c2a1d9e4b7c.zip",
+            "d4e5f6a7",
+            "123456789",
+            "download",
+            "download.zip",
+            "file",
+            "dl",
+            "raw",
+            "remote-archive",
+            "aBcDeF",
+            "kX9fG",
+        ] {
+            assert!(is_garbage_archive_name(bad), "expected garbage: {bad}");
+        }
+    }
+
+    #[test]
+    fn preserves_meaningful_names() {
+        for good in [
+            "Blender-4.2-Windows.zip",
+            "Photos_2025.zip",
+            "GameAssets.zip",
+            "MyGame.zip",
+            "myProject.zip",
+            "PDFReader.zip",
+            "Photos2025.zip",
+            "Windows11.zip",
+            "GTA5.zip",
+            "ubuntu-24.04-desktop.zip",
+            "Season 1 Complete.zip",
+            "Minecraft.zip",
+            "ARKHIVE.zip",
+            "SDK.zip",
+            "iPhone15.zip",
+            "notes.zip",
+            "日本語アーカイブ.zip",
+        ] {
+            assert!(!is_garbage_archive_name(good), "expected meaningful: {good}");
+        }
+    }
+
+    #[test]
+    fn infers_name_from_single_folder() {
+        let entries = vec![
+            fake_file("Cool Game/bin/game.exe", 50_000_000),
+            fake_file("Cool Game/data/pack.bin", 120_000_000),
+            fake_file("Cool Game/README.txt", 1_000),
+        ];
+        assert_eq!(infer_name_from_entries(&entries).as_deref(), Some("Cool Game"));
+    }
+
+    #[test]
+    fn infers_name_from_biggest_folder_ignoring_small_root_files() {
+        let entries = vec![
+            fake_file("README.txt", 1_500),
+            fake_file("SmallDocs/guide.pdf", 200_000),
+            fake_file("MainAssets/tex1.png", 40_000_000),
+            fake_file("MainAssets/tex2.png", 50_000_000),
+            fake_file("__MACOSX/._README.txt", 999_999_999),
+        ];
+        assert_eq!(infer_name_from_entries(&entries).as_deref(), Some("MainAssets"));
+    }
+
+    #[test]
+    fn infers_name_from_biggest_file_when_larger_than_folders() {
+        let entries = vec![
+            fake_file("Movie.2025.1080p.mkv", 4_000_000_000),
+            fake_file("Subs/english.srt", 50_000),
+        ];
+        assert_eq!(infer_name_from_entries(&entries).as_deref(), Some("Movie.2025.1080p"));
+    }
+
+    #[test]
+    fn infers_name_from_largest_top_file() {
+        let entries = vec![
+            fake_file("tiny.txt", 100),
+            fake_file("SetupInstaller.exe", 120_000_000),
+        ];
+        assert_eq!(infer_name_from_entries(&entries).as_deref(), Some("SetupInstaller"));
+    }
+
+    #[test]
+    fn parses_url_name_with_percent_decoding() {
+        assert_eq!(url_name("https://example.com/files/My%20Game.zip?token=abc#top"), "My Game.zip");
+        assert_eq!(url_name("https://pixeldrain.com/api/file/iwIGuufwu"), "iwIGuufwu");
+    }
+
+    #[test]
+    fn parses_zip_cd_entry_across_partial_buffer() {
+        let name = b"folder/hello.txt";
+        let mut cd = Vec::new();
+        cd.extend_from_slice(ZIP_CENTRAL);
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        cd.extend_from_slice(&0u16.to_le_bytes());  // flags
+        cd.extend_from_slice(&8u16.to_le_bytes());  // method deflate
+        cd.extend_from_slice(&0u16.to_le_bytes());  // mod time
+        cd.extend_from_slice(&0u16.to_le_bytes());  // mod date
+        cd.extend_from_slice(&0x12345678u32.to_le_bytes()); // crc
+        cd.extend_from_slice(&42u32.to_le_bytes()); // packed
+        cd.extend_from_slice(&99u32.to_le_bytes()); // unpacked
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes()); // name len
+        cd.extend_from_slice(&0u16.to_le_bytes());  // extra len
+        cd.extend_from_slice(&0u16.to_le_bytes());  // comment len
+        cd.extend_from_slice(&0u16.to_le_bytes());  // disk start
+        cd.extend_from_slice(&0u16.to_le_bytes());  // int attrs
+        cd.extend_from_slice(&0u32.to_le_bytes());  // ext attrs
+        cd.extend_from_slice(&128u32.to_le_bytes()); // local header offset
+        cd.extend_from_slice(name);
+
+        // Truncated buffer returns Ok(None) cleanly so streaming can wait for next chunk
+        assert!(parse_zip_cd_entry(&cd[..cd.len() - 3], 0, 0).unwrap().is_none());
+        let (entry, consumed) = parse_zip_cd_entry(&cd, 0, 10).unwrap().unwrap();
+        assert_eq!(consumed, cd.len());
+        assert_eq!(entry.path, "folder/hello.txt");
+        assert_eq!(entry.size, 99);
+        assert_eq!(entry.packed_size, 42);
+        assert_eq!(entry.header_offset, 138);
+    }
 }
