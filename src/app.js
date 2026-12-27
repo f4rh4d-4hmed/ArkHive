@@ -201,6 +201,16 @@ function render() {
   document.querySelectorAll('[data-partial="true"]').forEach(box => box.indeterminate = true);
 }
 
+function renderSettingsOverlay() {
+  document.querySelector('[data-settings-backdrop]')?.remove();
+  if (state.settingsOpen) $('#app').insertAdjacentHTML('beforeend', settingsPanel());
+}
+
+function closeSettings() {
+  state.settingsOpen = false;
+  document.querySelector('[data-settings-backdrop]')?.remove();
+}
+
 function toast(message, tone = 'normal') {
   const element = document.createElement('div'); element.className = `toast ${tone}`; element.textContent = message;
   $('#toast-region').append(element); requestAnimationFrame(() => element.classList.add('show'));
@@ -239,7 +249,7 @@ async function queueSelection(tabId) {
 }
 async function saveSettings(form) {
   const next = { ...state.settings, chunkMib: Number(new FormData(form).get('chunkMib')), speedLimitMbps: Number(new FormData(form).get('speedLimitMbps')) };
-  try { state.settings = await invoke('save_settings', { settings: next }); state.settingsOpen = false; render(); toast('Transfer settings saved.', 'success'); } catch (error) { toast(String(error), 'error'); }
+  try { state.settings = await invoke('save_settings', { settings: next }); closeSettings(); toast('Transfer settings saved.', 'success'); } catch (error) { toast(String(error), 'error'); }
 }
 
 document.addEventListener('submit', event => {
@@ -255,6 +265,8 @@ document.addEventListener('input', event => {
       state.importDrafts.set(tab.id, draft);
     }
   }
+  if (event.target.matches('#settings-form [name="chunkMib"]')) state.settings.chunkMib = Number(event.target.value);
+  if (event.target.matches('#settings-form [name="speedLimitMbps"]')) state.settings.speedLimitMbps = Number(event.target.value);
   if (event.target.matches('[data-filter]')) { state.filters.set(event.target.dataset.filter, event.target.value.toLowerCase()); render(); $('#app [data-filter]')?.focus(); }
   if (event.target.matches('[data-proxy-url]')) { const proxy = state.settings.proxies.find(item => item.id === event.target.dataset.proxyUrl); if (proxy) proxy.url = event.target.value; }
 });
@@ -265,7 +277,7 @@ document.addEventListener('change', event => {
 });
 document.addEventListener('click', event => {
   if (!(event.target instanceof Element)) return;
-  if (event.target.matches('[data-settings-backdrop]')) { state.settingsOpen = false; render(); return; }
+  if (event.target.matches('[data-settings-backdrop]')) { closeSettings(); return; }
   const target = event.target.closest('[data-action], [data-tab], [data-close-tab], [data-folder-toggle], [data-theme], [data-remove-proxy]'); if (!target) return;
   if (target.closest('button, a')) event.preventDefault();
   if (target.dataset.tab) { state.activeId = target.dataset.tab; render(); return; }
@@ -277,16 +289,16 @@ document.addEventListener('click', event => {
     document.querySelectorAll('[data-theme]').forEach(button => button.classList.toggle('selected', button.dataset.theme === state.settings.theme));
     return;
   }
-  if (target.dataset.removeProxy) { state.settings.proxies = state.settings.proxies.filter(item => item.id !== target.dataset.removeProxy); render(); return; }
+  if (target.dataset.removeProxy) { state.settings.proxies = state.settings.proxies.filter(item => item.id !== target.dataset.removeProxy); renderSettingsOverlay(); return; }
   switch (target.dataset.action) {
     case 'new-tab': newTab(); break;
-    case 'settings': state.settingsOpen = true; render(); break;
-    case 'close-settings': state.settingsOpen = false; render(); break;
+    case 'settings': state.settingsOpen = true; renderSettingsOverlay(); break;
+    case 'close-settings': closeSettings(); break;
     case 'local-import': importLocal(); break;
     case 'select-all': { const tab = archiveTab(target.dataset.archiveTab); state.selections.set(tab.id, new Set(tab.archive.entries.filter(entry => entry.kind === 'file').map(entry => entry.path))); render(); break; }
     case 'clear-selection': state.selections.set(target.dataset.archiveTab, new Set()); render(); break;
     case 'queue-selection': queueSelection(target.dataset.archiveTab); break;
-    case 'add-proxy': state.settings.proxies.push({ id: id(), url: '', enabled: true }); render(); break;
+    case 'add-proxy': state.settings.proxies.push({ id: id(), url: '', enabled: true }); renderSettingsOverlay(); break;
   }
 });
 
