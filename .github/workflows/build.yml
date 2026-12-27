@@ -1,0 +1,116 @@
+name: Build ArkHive
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arkhive-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.platform }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x64
+          - name: Linux-x64
+            platform: ubuntu-24.04
+            rust_targets: ""
+            test_args: ""
+            build_args: "--bundles deb,appimage --no-sign"
+
+          # Windows x64
+          - name: Windows-x64
+            platform: windows-latest
+            rust_targets: ""
+            test_args: ""
+            build_args: "--bundles nsis --no-sign"
+
+          # macOS Apple Silicon
+          - name: macOS-arm64
+            platform: macos-latest
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+            test_args: "--target aarch64-apple-darwin"
+            build_args: "--target aarch64-apple-darwin --bundles app,dmg --no-sign"
+
+          # macOS Intel
+          - name: macOS-x64
+            platform: macos-latest
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+            test_args: "--target x86_64-apple-darwin"
+            build_args: "--target x86_64-apple-darwin --bundles app,dmg --no-sign"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Test frontend
+        run: npm test
+
+      # Tauri needs the frontend in dist/ to compile the Rust tests.
+      - name: Build frontend
+        run: npx vite build
+
+      - name: Test backend
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml ${{ matrix.test_args }}
+
+      - name: Build ArkHive
+        run: npm run build -- ${{ matrix.build_args }}
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ArkHive-${{ matrix.name }}
+          path: src-tauri/target/**/release/bundle/
+          if-no-files-found: error
+          retention-days: 14

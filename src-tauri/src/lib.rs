@@ -1827,3 +1827,6 @@ mod tests {
         assert_eq!(entry.header_offset, 138);
     }
 }
+
+#[cfg(test)]
+mod regression_tests;

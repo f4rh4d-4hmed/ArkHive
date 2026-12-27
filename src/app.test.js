@@ -1,0 +1,132 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@tauri-apps/api/event', () => ({ listen }));
+
+const archive = {
+  id: 'a1', name: 'pack.zip', version: 'ZIP', format: 'ZIP', sourceLabel: 'pack.zip', sourceType: 'remote',
+  totalSize: 100, rangeSupported: true, bytesUsed: 10, warning: null,
+  entries: [
+    { path: 'docs/readme.txt', kind: 'file', size: 1, method: 'Stored' },
+    { path: 'video.mp4', kind: 'file', size: 2, method: 'Stored' }
+  ]
+};
+
+const $ = selector => document.querySelector(selector);
+const text = selector => [...document.querySelectorAll(selector)].map(node => node.textContent.trim());
+const click = selector => $(selector).click();
+const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+function type(selector, value) {
+  const input = $(selector);
+  input.value = value;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+let replies;
+let listeners;
+
+// Each test loads a fresh app, so the previous one's handlers must be removed.
+async function boot() {
+  await import('./app.js');
+  await vi.waitFor(() => expect($('.import-view')).not.toBeNull());
+}
+
+async function openArchive() {
+  type('#archive-url', 'https://example.com/pack.zip');
+  click('.import-button');
+  await vi.waitFor(() => expect($('.tree-file')).not.toBeNull());
+}
+
+beforeEach(() => {
+  vi.resetModules();
+  listeners = [];
+  const add = document.addEventListener.bind(document);
+  vi.spyOn(document, 'addEventListener').mockImplementation((...args) => { listeners.push(args); add(...args); });
+  vi.stubGlobal('CSS', { escape: value => String(value) });
+  document.body.innerHTML = '<main id="app"></main><div id="toast-region"></div>';
+  replies = {
+    get_settings: () => ({ chunkMib: 4, speedLimitMbps: 0, theme: 'dark', proxies: [] }),
+    get_library: () => [],
+    import_archive: () => structuredClone(archive)
+  };
+  invoke.mockReset();
+  invoke.mockImplementation(async (command, args) => replies[command](args));
+  listen.mockReset();
+  listen.mockResolvedValue(() => {});
+});
+
+afterEach(() => {
+  listeners.forEach(args => document.removeEventListener(...args));
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('library', () => {
+  it('lists downloaded files, including nested ones', async () => {
+    replies.get_library = () => [
+      { id: 'r1', archiveName: 'pack.zip', path: 'docs/readme.txt', size: 10, downloaded: 10, status: 'complete' },
+      { id: 'r2', archiveName: 'pack.zip', path: 'video.mp4', size: 10, downloaded: 0, status: 'failed', error: '<b>boom</b>' }
+    ];
+    await boot();
+    click('[data-tab="library"]');
+    expect(text('.library-file-line span')).toEqual(['readme.txt', 'video.mp4']);
+    expect($('.library-tree').innerHTML).toContain('&lt;b&gt;boom&lt;/b&gt;');
+  });
+});
+
+describe('archive view', () => {
+  it('keeps the filter input while typing and matches without case', async () => {
+    await boot();
+    await openArchive();
+    const input = $('[data-filter]');
+    type('[data-filter]', 'READ');
+    expect($('[data-filter]')).toBe(input);
+    expect(input.value).toBe('READ');
+    expect(text('.tree-file span')).toEqual(['readme.txt']);
+  });
+
+  it('keeps a folder collapsed after the page is redrawn', async () => {
+    await boot();
+    await openArchive();
+    click('[data-folder-toggle="docs"]');
+    click('[data-action="select-all"]');
+    expect($('.tree-folder').classList.contains('collapsed')).toBe(true);
+    expect($('.download-button b').textContent).toBe('2');
+  });
+
+  it('shows the result in the tab that started indexing', async () => {
+    let finish;
+    replies.import_archive = () => new Promise(resolve => { finish = resolve; });
+    await boot();
+    type('#archive-url', 'https://example.com/pack.zip');
+    click('.import-button');
+    click('[data-tab="library"]');
+    finish(structuredClone(archive));
+    await settle();
+    expect(text('.tab > span')).toEqual(['Library', 'pack.zip']);
+    expect($('.library-view')).not.toBeNull();
+  });
+
+  it('labels a local archive as local', async () => {
+    replies.select_local_archive = () => '/tmp/pack.zip';
+    replies.import_local_archive = () => ({ ...structuredClone(archive), sourceType: 'local' });
+    await boot();
+    click('[data-action="local-import"]');
+    await vi.waitFor(() => expect($('[data-footer-status]')?.textContent).toBe('Local archive'));
+  });
+});
+
+describe('settings', () => {
+  it('discards edits on Cancel', async () => {
+    await boot();
+    click('[data-action="settings"]');
+    click('.theme-switch [data-theme="light"]');
+    type('[name="chunkMib"]', '32');
+    click('footer [data-action="close-settings"]');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    click('[data-action="settings"]');
+    expect($('[name="chunkMib"]').value).toBe('4');
+  });
+});

@@ -5,11 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "tauri dev",
-    "build": "tauri build"
+    "build": "tauri build",
+    "test": "vitest run"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0",
-    "vite": "^8.4.6"
+    "jsdom": "^31.3.0",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0"
