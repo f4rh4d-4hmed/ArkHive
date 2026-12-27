@@ -1577,7 +1577,12 @@ async fn extract_rar_with_unrar(source: &ArchiveSource, entry: &ArchiveEntry, ar
         // Extract into a unique temporary folder so `unrar x` keeps internal
         // paths without overwriting an existing file at `output`.
         tokio::fs::create_dir_all(&extract_dir).await?;
-        let status = tokio::process::Command::new("unrar").arg("x").arg("-o+").arg("-idq").arg(&fragment).arg(&extract_dir).output().await
+        let mut command = tokio::process::Command::new("unrar");
+        command.arg("x").arg("-o+").arg("-idq").arg(&fragment).arg(&extract_dir);
+        // Stop a console window flashing up when unrar runs from the windowed app.
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let status = command.output().await
             .map_err(|_| ArkError::Message("compressed RAR5 extraction requires the `unrar` executable on PATH; stored RAR files work without it".into()))?;
         if !status.status.success() {
             return Err(ArkError::Message(format!("unrar failed: {}", String::from_utf8_lossy(&status.stderr).trim())));
