@@ -9,7 +9,7 @@ npm.cmd install
 npm.cmd run dev
 ```
 
-Downloads are placed in `~/Downloads/ArkHive/<archive name>/`.
+Downloads are placed in `~/Downloads/<archive name or the name of biggest folder in the archive>/`.
 
 ## Current format behavior
 
