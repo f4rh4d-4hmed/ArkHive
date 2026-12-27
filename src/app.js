@@ -1,0 +1,281 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+
+const state = {
+  tabs: [
+    { id: 'library', type: 'library', title: 'Library' },
+    { id: 'new-1', type: 'new', title: 'New tab' }
+  ],
+  activeId: 'new-1',
+  settings: { chunkMib: 4, speedLimitMbps: 0, theme: 'dark', proxies: [] },
+  downloads: [],
+  selections: new Map(),
+  filters: new Map(),
+  settingsOpen: false,
+  importBusy: false
+};
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const esc = (value = '') => String(value).replace(/[&<>'"]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char]);
+const id = () => crypto.randomUUID();
+
+function bytes(value) {
+  const number = Number(value || 0);
+  if (number < 1024) return `${number} B`;
+  const unit = ['KB', 'MB', 'GB', 'TB'];
+  const power = Math.min(Math.floor(Math.log(number) / Math.log(1024)) - 1, unit.length - 1);
+  return `${(number / (1024 ** (power + 1))).toFixed(number / (1024 ** (power + 1)) >= 10 ? 0 : 1)} ${unit[power]}`;
+}
+
+function icon(name) {
+  const paths = {
+    archive: '<path d="M5 3.8h10l1 2.3v12.1H4V6.1L5 3.8Z"/><path d="M8 8h4M8 11h4M8 14h3"/>',
+    library: '<path d="M4 5.5h5l1.5 1.8H20v11.2H4z"/><path d="M7 11h10M7 14h7"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    link: '<path d="M10.2 13.8a4 4 0 0 0 5.7.1l2-2a4 4 0 0 0-5.7-5.7l-1.1 1.1"/><path d="M13.8 10.2a4 4 0 0 0-5.7-.1l-2 2a4 4 0 0 0 5.7 5.7l1.1-1.1"/>',
+    folder: '<path d="M3.7 6.8h6l1.8 2H20v9.5H3.7z"/>',
+    file: '<path d="M6 3.5h7l4 4v13H6z"/><path d="M13 3.8v4h4M8.7 12h5.5M8.7 15h5.5"/>',
+    download: '<path d="M12 3v11M8 10.5l4 4 4-4M5 18.5h14"/>',
+    search: '<circle cx="10.8" cy="10.8" r="5.7"/><path d="m15.2 15.2 4 4"/>',
+    close: '<path d="m7 7 10 10M17 7 7 17"/>',
+    gear: '<circle cx="12" cy="12" r="3.1"/><path d="M19 12a7.6 7.6 0 0 0-.1-1.2l2-1.5-2-3.5-2.4 1A7.6 7.6 0 0 0 14.4 5L14 2h-4l-.4 3a7.5 7.5 0 0 0-2.1 1.2l-2.4-1-2 3.5 2 1.5A7.6 7.6 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.5 2.4-1A7.6 7.6 0 0 0 9.6 19l.4 3h4l.4-3a7.5 7.5 0 0 0 2.1-1.2l2.4 1 2-3.5-2-1.5c.1-.4.1-.8.1-1.2Z"/>',
+    dots: '<circle cx="12" cy="5" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="19" r="1" fill="currentColor"/>',
+    chevron: '<path d="m9 5 7 7-7 7"/>',
+    check: '<path d="m5 12 4.2 4.2L19 6.5"/>',
+    sun: '<circle cx="12" cy="12" r="3.4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+    moon: '<path d="M20.5 14.5A8.7 8.7 0 0 1 9.5 3.5 8.7 8.7 0 1 0 20.5 14.5Z"/>',
+    warning: '<path d="M10.3 4.2 2.7 18a1.3 1.3 0 0 0 1.1 2h16.4a1.3 1.3 0 0 0 1.1-2L13.7 4.2a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 16.5v.1"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 10.5v5M12 7.8v.1"/>',
+    spinner: '<path d="M20 12a8 8 0 1 1-2.3-5.7"/>'
+  };
+  return `<svg class="icon icon-${name}" viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.file}</svg>`;
+}
+
+function activeTab() { return state.tabs.find(tab => tab.id === state.activeId); }
+function archiveTab(id) { return state.tabs.find(tab => tab.id === id && tab.type === 'archive'); }
+function folderTree(entries) {
+  const root = { folders: new Map(), files: [] };
+  for (const entry of entries.filter(item => item.kind === 'file')) {
+    const parts = entry.path.split('/').filter(Boolean);
+    let node = root;
+    parts.slice(0, -1).forEach(part => {
+      if (!node.folders.has(part)) node.folders.set(part, { folders: new Map(), files: [] });
+      node = node.folders.get(part);
+    });
+    node.files.push(entry);
+  }
+  return root;
+}
+function descendantPaths(node) {
+  return [
+    ...node.files.map(file => file.path),
+    ...[...node.folders.values()].flatMap(descendantPaths)
+  ];
+}
+
+function tabBar() {
+  return `<nav class="tabs" aria-label="Open tabs">
+    <div class="window-brand"><div class="brand-mark">A</div><span>ARKHIVE</span></div>
+    <div class="tab-scroller">${state.tabs.map(tab => `<button class="tab ${tab.id === state.activeId ? 'active' : ''}" data-tab="${esc(tab.id)}">
+      ${tab.type === 'library' ? icon('library') : tab.type === 'new' ? icon('plus') : icon('archive')}
+      <span>${esc(tab.title)}</span>${tab.type !== 'library' ? `<i class="tab-close" data-close-tab="${esc(tab.id)}">${icon('close')}</i>` : ''}
+    </button>`).join('')}</div>
+    <button class="tab-add" data-action="new-tab" title="Open new tab">${icon('plus')}</button>
+    <button class="header-menu" data-action="settings" title="ArkHive settings">${icon('dots')}</button>
+  </nav>`;
+}
+
+function importView(tab) {
+  return `<section class="import-view view-enter" data-view="${esc(tab.id)}">
+    <div class="import-hero">
+      <div class="hero-orbit orbit-a"></div><div class="hero-orbit orbit-b"></div>
+      <div class="hero-emblem">${icon('archive')}</div>
+      <div class="eyebrow"><span></span> Range-first archive browser</div>
+      <h1>Open a universe<br><em>without the wait.</em></h1>
+      <p>Index remote ZIP, ZIP64, and RAR5 archives from their headers. Nothing is fetched until you choose a file.</p>
+    </div>
+    <form class="import-card" id="import-form">
+      <label for="archive-url">Archive link or cURL command</label>
+      <div class="url-entry">
+        <span>${icon('link')}</span><textarea id="archive-url" rows="2" required placeholder="https://example.com/collection.zip&#10;or paste a complete cURL command"></textarea>
+        <button class="import-button" type="submit" ${state.importBusy ? 'disabled' : ''}>${state.importBusy ? `${icon('spinner')} Indexing` : `Index archive ${icon('chevron')}`}</button>
+      </div>
+      <details class="headers-details">
+        <summary>Custom request headers <span>cookies, referer, authorization</span></summary>
+        <textarea id="custom-headers" spellcheck="false" placeholder="Authorization: Bearer …&#10;Referer: https://example.com/"></textarea>
+      </details>
+      <div class="import-divider"><span>or</span></div>
+      <button type="button" class="local-import" data-action="local-import">${icon('folder')} Import an archive from this device</button>
+      <p class="trust-note">${icon('info')} ArkHive checks the server with a real <code>Range: bytes=0-0</code> request before indexing.</p>
+    </form>
+    <div class="feature-pills"><span>${icon('download')} Selective downloads</span><span>${icon('archive')} ZIP · ZIP64 · RAR5</span><span>${icon('check')} Rust-only file streams</span></div>
+  </section>`;
+}
+
+function archiveNode(node, context, path = '', depth = 0) {
+  const { selected, filter } = context;
+  const blocks = [];
+  [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([name, child]) => {
+    const relative = path ? `${path}/${name}` : name;
+    const childPaths = descendantPaths(child);
+    const visible = !filter || childPaths.some(item => item.toLowerCase().includes(filter));
+    if (!visible) return;
+    const checked = childPaths.length && childPaths.every(item => selected.has(item));
+    const partial = !checked && childPaths.some(item => selected.has(item));
+    blocks.push(`<li class="tree-folder" style="--depth:${depth}"><div class="tree-row folder-row" data-folder="${esc(relative)}">
+      <button class="folder-toggle" data-folder-toggle="${esc(relative)}">${icon('chevron')}</button>
+      <input type="checkbox" data-folder-select="${esc(relative)}" ${checked ? 'checked' : ''} ${partial ? 'data-partial="true"' : ''}/>
+      ${icon('folder')}<span>${esc(name)}</span><small>${childPaths.length}</small>
+    </div><ul>${archiveNode(child, context, relative, depth + 1)}</ul></li>`);
+  });
+  node.files.sort((a, b) => a.path.localeCompare(b.path)).forEach(file => {
+    if (filter && !file.path.toLowerCase().includes(filter)) return;
+    blocks.push(`<li class="tree-file" style="--depth:${depth}"><label class="tree-row"><input type="checkbox" data-file-select="${esc(file.path)}" ${selected.has(file.path) ? 'checked' : ''}/>${icon('file')}<span title="${esc(file.path)}">${esc(file.path.split('/').pop())}</span><small>${bytes(file.size)}</small><em>${esc(file.method)}</em></label></li>`);
+  });
+  return blocks.join('');
+}
+
+function archiveView(tab) {
+  const info = tab.archive;
+  const selected = state.selections.get(tab.id) || new Set();
+  const filter = state.filters.get(tab.id) || '';
+  const files = info.entries.filter(entry => entry.kind === 'file');
+  const total = files.reduce((sum, entry) => sum + Number(entry.size), 0);
+  return `<section class="archive-view view-enter" data-view="${esc(tab.id)}">
+    <header class="archive-head">
+      <div class="archive-heading"><div class="archive-icon">${icon('archive')}</div><div><div class="archive-title-line"><h1>${esc(info.name)}</h1><span class="format-chip">${esc(info.version)}</span></div><p>${esc(info.sourceLabel)} · ${bytes(info.totalSize)} · ${files.length.toLocaleString()} files</p></div></div>
+      <div class="archive-actions"><button class="secondary-button" data-action="clear-selection" data-archive-tab="${esc(tab.id)}">Clear</button><button class="download-button" data-action="queue-selection" data-archive-tab="${esc(tab.id)}" ${selected.size ? '' : 'disabled'}>${icon('download')} Download <b>${selected.size || ''}</b></button></div>
+    </header>
+    ${info.warning ? `<aside class="archive-warning">${icon('warning')}<span>${esc(info.warning)}</span></aside>` : ''}
+    <div class="explorer-toolbar"><div class="search-box">${icon('search')}<input data-filter="${esc(tab.id)}" value="${esc(filter)}" placeholder="Filter ${files.length.toLocaleString()} files"/></div><div class="selection-summary"><button data-action="select-all" data-archive-tab="${esc(tab.id)}">Select all</button><span>${selected.size ? `${selected.size} selected · ${bytes([...selected].reduce((sum, path) => sum + (files.find(file => file.path === path)?.size || 0), 0))}` : `${bytes(total)} unpacked`}</span></div></div>
+    <div class="explorer-shell"><div class="explorer-label"><span>ARCHIVE CONTENTS</span><span>SIZE</span></div><ul class="file-tree">${archiveNode(folderTree(info.entries), { selected, filter }) || '<li class="empty-tree">No matching files</li>'}</ul></div>
+    <footer class="archive-footer"><span>${icon('info')} Metadata was read through byte ranges only. Files stream directly from Rust when queued.</span><span>${info.rangeSupported ? 'Range verified' : 'Local archive'}</span></footer>
+  </section>`;
+}
+
+function libraryTree(records, node = { folders: new Map(), records: [] }, path = '') {
+  if (!records) return '';
+  if (node === undefined) return '';
+  const output = [];
+  [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([name, child]) => output.push(`<li class="library-branch"><details open><summary>${icon('chevron')}${icon('folder')}<span>${esc(name)}</span></summary><ul>${libraryTree(null, child)}</ul></details></li>`));
+  node.records.forEach(record => {
+    const percent = record.size ? Math.min(100, Math.round(record.downloaded / record.size * 100)) : 0;
+    const status = record.status === 'complete' ? 'done' : record.status === 'failed' ? 'failed' : record.status === 'downloading' ? 'active' : 'queued';
+    output.push(`<li class="library-file"><div class="library-file-line">${icon('file')}<span title="${esc(record.path)}">${esc(record.path.split('/').pop())}</span><i class="status-dot ${status}"></i></div><div class="download-meta"><span>${record.status === 'downloading' ? `${bytes(record.downloaded)} / ${bytes(record.size)}` : record.status === 'complete' ? bytes(record.size) : record.status === 'failed' ? esc(record.error || 'Failed') : 'Queued'}</span>${record.status === 'downloading' ? `<div class="mini-progress"><i style="width:${percent}%"></i></div>` : ''}</div></li>`);
+  });
+  return output.join('');
+}
+function makeLibraryNode(records) {
+  const root = { folders: new Map(), records: [] };
+  records.forEach(record => {
+    let node = root;
+    record.path.split('/').filter(Boolean).slice(0, -1).forEach(part => { if (!node.folders.has(part)) node.folders.set(part, { folders: new Map(), records: [] }); node = node.folders.get(part); });
+    node.records.push(record);
+  });
+  return root;
+}
+function libraryView() {
+  const grouped = new Map();
+  state.downloads.forEach(record => { if (!grouped.has(record.archiveName)) grouped.set(record.archiveName, []); grouped.get(record.archiveName).push(record); });
+  const active = state.downloads.filter(record => record.status === 'downloading').length;
+  const queued = state.downloads.filter(record => record.status === 'queued').length;
+  return `<section class="library-view view-enter"><header class="library-head"><div><div class="eyebrow"><span></span> Download workspace</div><h1>Your <em>Library</em></h1><p>${state.downloads.length ? `${active ? `${active} downloading` : queued ? `${queued} in queue` : 'All clear'} · ${state.downloads.filter(item => item.status === 'complete').length} completed` : 'Selected archive files land here in a sequential queue.'}</p></div><button class="secondary-button" data-action="new-tab">${icon('plus')} New archive</button></header>
+    <section class="queue-overview"><div><span>QUEUE</span><strong>${active + queued}</strong><small>active & waiting</small></div><div><span>COMPLETE</span><strong>${state.downloads.filter(item => item.status === 'complete').length}</strong><small>files ready</small></div><div><span>TRANSFERRED</span><strong>${bytes(state.downloads.reduce((sum, item) => sum + Number(item.downloaded || 0), 0))}</strong><small>this session</small></div><div class="queue-mode">${icon('download')}<p><b>Sequential mode</b><br>One file at a time</p></div></section>
+    <section class="library-tree-shell"><div class="library-tree-title"><span>EXPLORER</span><span>${state.downloads.length} items</span></div>${grouped.size ? `<ul class="library-tree">${[...grouped.entries()].map(([name, records]) => `<li class="archive-root"><details open><summary>${icon('chevron')}${icon('archive')}<b>${esc(name)}</b><small>${records.length}</small></summary><ul>${libraryTree(null, makeLibraryNode(records))}</ul></details></li>`).join('')}</ul>` : `<div class="library-empty"><div>${icon('library')}</div><h2>The library is quiet.</h2><p>Browse an archive and select exactly what you need.</p><button class="download-button" data-action="new-tab">${icon('plus')} Open archive</button></div>`}</section>
+  </section>`;
+}
+
+function settingsPanel() {
+  if (!state.settingsOpen) return '';
+  const proxies = state.settings.proxies || [];
+  return `<div class="modal-backdrop" data-action="close-settings"><section class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title" onclick="event.stopPropagation()"><header><div><span class="eyebrow"><span></span> ArkHive preferences</span><h2 id="settings-title">Transfer controls</h2></div><button class="icon-button" data-action="close-settings">${icon('close')}</button></header><form id="settings-form"><section><label class="settings-label">Appearance</label><div class="theme-switch"><button type="button" data-theme="light" class="${state.settings.theme === 'light' ? 'selected' : ''}">${icon('sun')} Light</button><button type="button" data-theme="dark" class="${state.settings.theme === 'dark' ? 'selected' : ''}">${icon('moon')} Dark</button></div></section><section class="settings-grid"><label>Range chunk size <div class="number-input"><input name="chunkMib" type="number" min="1" max="64" value="${state.settings.chunkMib}"/><span>MiB</span></div><small>Each file range is requested in these parts.</small></label><label>Speed ceiling <div class="number-input"><input name="speedLimitMbps" type="number" min="0" max="10000" value="${state.settings.speedLimitMbps}"/><span>MB/s</span></div><small>Use 0 to leave throughput unlimited.</small></label></section><section class="proxy-section"><div class="proxy-head"><div><label class="settings-label">Smart proxy routing</label><p>Active proxies rotate per queued file.</p></div><button class="secondary-button compact" type="button" data-action="add-proxy">${icon('plus')} Add proxy</button></div><div class="proxy-list">${proxies.length ? proxies.map(proxy => `<div class="proxy-row"><input type="checkbox" data-proxy-enabled="${esc(proxy.id)}" ${proxy.enabled ? 'checked' : ''}/><input class="proxy-url" data-proxy-url="${esc(proxy.id)}" value="${esc(proxy.url)}" placeholder="http://proxy:8080"/><button type="button" class="remove-proxy" data-remove-proxy="${esc(proxy.id)}">${icon('close')}</button></div>`).join('') : '<div class="no-proxy">Direct connection. Add HTTP(S) or SOCKS5 proxies to route queued files round-robin.</div>'}</div></section><footer><button type="button" class="secondary-button" data-action="close-settings">Cancel</button><button type="submit" class="download-button">Save settings</button></footer></form></section></div>`;
+}
+
+function render() {
+  document.documentElement.dataset.theme = state.settings.theme || 'dark';
+  const tab = activeTab();
+  const content = tab?.type === 'library' ? libraryView() : tab?.type === 'archive' ? archiveView(tab) : importView(tab || state.tabs[1]);
+  $('#app').innerHTML = `${tabBar()}<div class="app-content">${content}</div>${settingsPanel()}`;
+  document.querySelectorAll('[data-partial="true"]').forEach(box => box.indeterminate = true);
+}
+
+function toast(message, tone = 'normal') {
+  const element = document.createElement('div'); element.className = `toast ${tone}`; element.textContent = message;
+  $('#toast-region').append(element); requestAnimationFrame(() => element.classList.add('show'));
+  setTimeout(() => { element.classList.remove('show'); setTimeout(() => element.remove(), 250); }, 4200);
+}
+
+async function refreshLibrary() {
+  state.downloads = await invoke('get_library');
+  if (activeTab()?.type === 'library') render();
+}
+function newTab() { const tab = { id: id(), type: 'new', title: 'New tab' }; state.tabs.push(tab); state.activeId = tab.id; render(); }
+function closeTab(tabId) { if (tabId === 'library') return; const index = state.tabs.findIndex(tab => tab.id === tabId); state.tabs.splice(index, 1); state.activeId = state.tabs[Math.max(0, index - 1)]?.id || 'library'; render(); }
+
+async function importRemote() {
+  const input = $('#archive-url')?.value || ''; const headers = $('#custom-headers')?.value || '';
+  state.importBusy = true; render();
+  try {
+    const archive = await invoke('import_archive', { request: { input, headers } });
+    const tab = activeTab(); tab.type = 'archive'; tab.title = archive.name; tab.archive = archive;
+    state.selections.set(tab.id, new Set()); state.filters.set(tab.id, '');
+    state.importBusy = false; render(); toast(`${archive.entries.filter(entry => entry.kind === 'file').length.toLocaleString()} files indexed — no file data downloaded.`, 'success');
+  } catch (error) { state.importBusy = false; render(); toast(String(error), 'error'); }
+}
+async function importLocal() {
+  try {
+    const path = await invoke('select_local_archive'); if (!path) return;
+    state.importBusy = true; render(); const archive = await invoke('import_local_archive', { path });
+    const tab = activeTab(); tab.type = 'archive'; tab.title = archive.name; tab.archive = archive; state.selections.set(tab.id, new Set()); state.filters.set(tab.id, ''); state.importBusy = false; render();
+    toast(`Local archive indexed: ${archive.name}`, 'success');
+  } catch (error) { state.importBusy = false; render(); toast(String(error), 'error'); }
+}
+async function queueSelection(tabId) {
+  const tab = archiveTab(tabId); const paths = [...(state.selections.get(tabId) || [])];
+  if (!paths.length) return;
+  try { const items = await invoke('queue_downloads', { request: { archiveId: tab.archive.id, paths } }); await refreshLibrary(); toast(`${items.length} ${items.length === 1 ? 'file' : 'files'} added to the sequential queue.`, 'success'); } catch (error) { toast(String(error), 'error'); }
+}
+async function saveSettings(form) {
+  const next = { ...state.settings, chunkMib: Number(new FormData(form).get('chunkMib')), speedLimitMbps: Number(new FormData(form).get('speedLimitMbps')) };
+  try { state.settings = await invoke('save_settings', { settings: next }); state.settingsOpen = false; render(); toast('Transfer settings saved.', 'success'); } catch (error) { toast(String(error), 'error'); }
+}
+
+document.addEventListener('submit', event => {
+  if (event.target.id === 'import-form') { event.preventDefault(); importRemote(); }
+  if (event.target.id === 'settings-form') { event.preventDefault(); saveSettings(event.target); }
+});
+document.addEventListener('input', event => {
+  if (event.target.matches('[data-filter]')) { state.filters.set(event.target.dataset.filter, event.target.value.toLowerCase()); render(); $('#app [data-filter]')?.focus(); }
+  if (event.target.matches('[data-proxy-url]')) { const proxy = state.settings.proxies.find(item => item.id === event.target.dataset.proxyUrl); if (proxy) proxy.url = event.target.value; }
+});
+document.addEventListener('change', event => {
+  if (event.target.matches('[data-file-select]')) { const tab = activeTab(); const set = state.selections.get(tab.id) || new Set(); event.target.checked ? set.add(event.target.dataset.fileSelect) : set.delete(event.target.dataset.fileSelect); state.selections.set(tab.id, set); render(); }
+  if (event.target.matches('[data-folder-select]')) { const tab = activeTab(); const node = folderTree(tab.archive.entries); let target = node; event.target.dataset.folderSelect.split('/').forEach(part => target = target?.folders.get(part)); const set = state.selections.get(tab.id) || new Set(); const paths = target ? descendantPaths(target) : []; paths.forEach(path => event.target.checked ? set.add(path) : set.delete(path)); state.selections.set(tab.id, set); render(); }
+  if (event.target.matches('[data-proxy-enabled]')) { const proxy = state.settings.proxies.find(item => item.id === event.target.dataset.proxyEnabled); if (proxy) proxy.enabled = event.target.checked; }
+});
+document.addEventListener('click', event => {
+  const target = event.target.closest('[data-action], [data-tab], [data-close-tab], [data-folder-toggle], [data-theme], [data-remove-proxy]'); if (!target) return;
+  if (target.dataset.tab) { state.activeId = target.dataset.tab; render(); return; }
+  if (target.dataset.closeTab) { closeTab(target.dataset.closeTab); return; }
+  if (target.dataset.folderToggle) { const row = target.closest('.tree-folder'); row?.classList.toggle('collapsed'); return; }
+  if (target.dataset.theme) { state.settings.theme = target.dataset.theme; render(); return; }
+  if (target.dataset.removeProxy) { state.settings.proxies = state.settings.proxies.filter(item => item.id !== target.dataset.removeProxy); render(); return; }
+  switch (target.dataset.action) {
+    case 'new-tab': newTab(); break;
+    case 'settings': state.settingsOpen = true; render(); break;
+    case 'close-settings': state.settingsOpen = false; render(); break;
+    case 'local-import': importLocal(); break;
+    case 'select-all': { const tab = archiveTab(target.dataset.archiveTab); state.selections.set(tab.id, new Set(tab.archive.entries.filter(entry => entry.kind === 'file').map(entry => entry.path))); render(); break; }
+    case 'clear-selection': state.selections.set(target.dataset.archiveTab, new Set()); render(); break;
+    case 'queue-selection': queueSelection(target.dataset.archiveTab); break;
+    case 'add-proxy': state.settings.proxies.push({ id: id(), url: '', enabled: true }); render(); break;
+  }
+});
+
+async function boot() {
+  try { state.settings = await invoke('get_settings'); } catch { /* browser preview fallback */ }
+  try { await refreshLibrary(); } catch { /* browser preview fallback */ }
+  try { await listen('download-progress', event => { const item = event.payload; const index = state.downloads.findIndex(record => record.id === item.id); if (index >= 0) state.downloads[index] = item; else state.downloads.push(item); if (activeTab()?.type === 'library') render(); }); } catch { /* browser preview fallback */ }
+  render();
+}
+boot();
