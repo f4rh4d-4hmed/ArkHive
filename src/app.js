@@ -11,8 +11,10 @@ const state = {
   downloads: [],
   selections: new Map(),
   filters: new Map(),
+  collapsed: new Map(),
   importDrafts: new Map(),
   settingsOpen: false,
+  settingsDraft: null,
   importBusy: false
 };
 
@@ -115,26 +117,35 @@ function importView(tab) {
 }
 
 function archiveNode(node, context, path = '', depth = 0) {
-  const { selected, filter } = context;
+  const { selected, filter, collapsed } = context;
+  const needle = (filter || '').toLowerCase();
   const blocks = [];
   [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([name, child]) => {
     const relative = path ? `${path}/${name}` : name;
     const childPaths = descendantPaths(child);
-    const visible = !filter || childPaths.some(item => item.toLowerCase().includes(filter));
+    const visible = !needle || childPaths.some(item => item.toLowerCase().includes(needle));
     if (!visible) return;
     const checked = childPaths.length && childPaths.every(item => selected.has(item));
     const partial = !checked && childPaths.some(item => selected.has(item));
-    blocks.push(`<li class="tree-folder" style="--depth:${depth}"><div class="tree-row folder-row" data-folder="${esc(relative)}">
+    const isCollapsed = collapsed?.has(relative);
+    blocks.push(`<li class="tree-folder${isCollapsed ? ' collapsed' : ''}" style="--depth:${depth}"><div class="tree-row folder-row" data-folder="${esc(relative)}">
       <button class="folder-toggle" data-folder-toggle="${esc(relative)}">${icon('chevron')}</button>
       <input type="checkbox" data-folder-select="${esc(relative)}" ${checked ? 'checked' : ''} ${partial ? 'data-partial="true"' : ''}/>
       ${icon('folder')}<span>${esc(name)}</span><small>${childPaths.length}</small>
     </div><ul>${archiveNode(child, context, relative, depth + 1)}</ul></li>`);
   });
   node.files.sort((a, b) => a.path.localeCompare(b.path)).forEach(file => {
-    if (filter && !file.path.toLowerCase().includes(filter)) return;
+    if (needle && !file.path.toLowerCase().includes(needle)) return;
     blocks.push(`<li class="tree-file" style="--depth:${depth}"><label class="tree-row"><input type="checkbox" data-file-select="${esc(file.path)}" ${selected.has(file.path) ? 'checked' : ''}/>${icon('file')}<span title="${esc(file.path)}">${esc(file.path.split('/').pop())}</span><small>${bytes(file.size)}</small><em>${esc(file.method)}</em></label></li>`);
   });
   return blocks.join('');
+}
+
+function archiveTreeHtml(tab) {
+  const selected = state.selections.get(tab.id) || new Set();
+  const filter = state.filters.get(tab.id) || '';
+  const collapsed = state.collapsed.get(tab.id) || new Set();
+  return archiveNode(folderTree(tab.archive.entries), { selected, filter, collapsed }) || '<li class="empty-tree">No matching files</li>';
 }
 
 function archiveView(tab) {
@@ -143,6 +154,7 @@ function archiveView(tab) {
   const filter = state.filters.get(tab.id) || '';
   const files = info.entries.filter(entry => entry.kind === 'file');
   const total = files.reduce((sum, entry) => sum + Number(entry.size), 0);
+  const footerStatus = info.sourceType === 'local' ? 'Local archive' : info.rangeSupported ? 'Range verified' : 'Local archive';
   return `<section class="archive-view view-enter" data-view="${esc(tab.id)}">
     <header class="archive-head">
       <div class="archive-heading"><div class="archive-icon">${icon('archive')}</div><div><div class="archive-title-line"><h1>${esc(info.name)}</h1><span class="format-chip">${esc(info.version)}</span></div><p>${esc(info.sourceLabel)} · ${bytes(info.totalSize)} · ${files.length.toLocaleString()} files</p></div></div>
@@ -150,8 +162,8 @@ function archiveView(tab) {
     </header>
     ${info.warning ? `<aside class="archive-warning">${icon('warning')}<span>${esc(info.warning)}</span></aside>` : ''}
     <div class="explorer-toolbar"><div class="search-box">${icon('search')}<input data-filter="${esc(tab.id)}" value="${esc(filter)}" placeholder="Filter ${files.length.toLocaleString()} files"/></div><div class="selection-summary"><button data-action="select-all" data-archive-tab="${esc(tab.id)}">Select all</button><span>${selected.size ? `${selected.size} selected · ${bytes([...selected].reduce((sum, path) => sum + (files.find(file => file.path === path)?.size || 0), 0))}` : `${bytes(total)} unpacked`}</span></div></div>
-    <div class="explorer-shell"><div class="explorer-label"><span>ARCHIVE CONTENTS</span><span>SIZE</span></div><ul class="file-tree">${archiveNode(folderTree(info.entries), { selected, filter }) || '<li class="empty-tree">No matching files</li>'}</ul></div>
-    <footer class="archive-footer"><span>${icon('info')} Metadata was read through byte ranges only. Files stream directly from Rust when queued.</span><span>${info.rangeSupported ? 'Range verified' : 'Local archive'}</span></footer>
+    <div class="explorer-shell"><div class="explorer-label"><span>ARCHIVE CONTENTS</span><span>SIZE</span></div><ul class="file-tree">${archiveTreeHtml(tab)}</ul></div>
+    <footer class="archive-footer"><span>${icon('info')} Metadata was read through byte ranges only. Files stream directly from Rust when queued.</span><span>${footerStatus}</span></footer>
   </section>`;
 }
 
@@ -188,12 +200,13 @@ function libraryView() {
 
 function settingsPanel() {
   if (!state.settingsOpen) return '';
-  const proxies = state.settings.proxies || [];
-  return `<div class="modal-backdrop" data-settings-backdrop><section class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title"><header><div><span class="eyebrow"><span></span> ArkHive preferences</span><h2 id="settings-title">Transfer controls</h2></div><button class="icon-button" type="button" data-action="close-settings">${icon('close')}</button></header><form id="settings-form"><section><label class="settings-label">Appearance</label><div class="theme-switch"><button type="button" data-theme="light" class="${state.settings.theme === 'light' ? 'selected' : ''}">${icon('sun')} Light</button><button type="button" data-theme="dark" class="${state.settings.theme === 'dark' ? 'selected' : ''}">${icon('moon')} Dark</button></div></section><section class="settings-grid"><label>Range chunk size <div class="number-input"><input name="chunkMib" type="number" min="1" max="64" value="${state.settings.chunkMib}"/><span>MiB</span></div><small>Each file range is requested in these parts.</small></label><label>Speed ceiling <div class="number-input"><input name="speedLimitMbps" type="number" min="0" max="10000" value="${state.settings.speedLimitMbps}"/><span>MB/s</span></div><small>Use 0 to leave throughput unlimited.</small></label></section><section class="proxy-section"><div class="proxy-head"><div><label class="settings-label">Smart proxy routing</label><p>Active proxies rotate per queued file.</p></div><button class="secondary-button compact" type="button" data-action="add-proxy">${icon('plus')} Add proxy</button></div><div class="proxy-list">${proxies.length ? proxies.map(proxy => `<div class="proxy-row"><input type="checkbox" data-proxy-enabled="${esc(proxy.id)}" ${proxy.enabled ? 'checked' : ''}/><input class="proxy-url" data-proxy-url="${esc(proxy.id)}" value="${esc(proxy.url)}" placeholder="http://proxy:8080"/><button type="button" class="remove-proxy" data-remove-proxy="${esc(proxy.id)}">${icon('close')}</button></div>`).join('') : '<div class="no-proxy">Direct connection. Add HTTP(S) or SOCKS5 proxies to route queued files round-robin.</div>'}</div></section><footer><button type="button" class="secondary-button" data-action="close-settings">Cancel</button><button type="submit" class="download-button">Save settings</button></footer></form></section></div>`;
+  const draft = state.settingsDraft || state.settings;
+  const proxies = draft.proxies || [];
+  return `<div class="modal-backdrop" data-settings-backdrop><section class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title"><header><div><span class="eyebrow"><span></span> ArkHive preferences</span><h2 id="settings-title">Transfer controls</h2></div><button class="icon-button" type="button" data-action="close-settings">${icon('close')}</button></header><form id="settings-form"><section><label class="settings-label">Appearance</label><div class="theme-switch"><button type="button" data-theme="light" class="${draft.theme === 'light' ? 'selected' : ''}">${icon('sun')} Light</button><button type="button" data-theme="dark" class="${draft.theme === 'dark' ? 'selected' : ''}">${icon('moon')} Dark</button></div></section><section class="settings-grid"><label>Range chunk size <div class="number-input"><input name="chunkMib" type="number" min="1" max="64" value="${draft.chunkMib}"/><span>MiB</span></div><small>Each file range is requested in these parts.</small></label><label>Speed ceiling <div class="number-input"><input name="speedLimitMbps" type="number" min="0" max="10000" value="${draft.speedLimitMbps}"/><span>MB/s</span></div><small>Use 0 to leave throughput unlimited.</small></label></section><section class="proxy-section"><div class="proxy-head"><div><label class="settings-label">Smart proxy routing</label><p>Active proxies rotate per queued file.</p></div><button class="secondary-button compact" type="button" data-action="add-proxy">${icon('plus')} Add proxy</button></div><div class="proxy-list">${proxies.length ? proxies.map(proxy => `<div class="proxy-row"><input type="checkbox" data-proxy-enabled="${esc(proxy.id)}" ${proxy.enabled ? 'checked' : ''}/><input class="proxy-url" data-proxy-url="${esc(proxy.id)}" value="${esc(proxy.url)}" placeholder="http://proxy:8080"/><button type="button" class="remove-proxy" data-remove-proxy="${esc(proxy.id)}">${icon('close')}</button></div>`).join('') : '<div class="no-proxy">Direct connection. Add HTTP(S) or SOCKS5 proxies to route queued files round-robin.</div>'}</div></section><footer><button type="button" class="secondary-button" data-action="close-settings">Cancel</button><button type="submit" class="download-button">Save settings</button></footer></form></section></div>`;
 }
 
 function render() {
-  document.documentElement.dataset.theme = state.settings.theme || 'dark';
+  document.documentElement.dataset.theme = (state.settingsOpen && state.settingsDraft ? state.settingsDraft.theme : state.settings.theme) || 'dark';
   const tab = activeTab();
   const content = tab?.type === 'library' ? libraryView() : tab?.type === 'archive' ? archiveView(tab) : importView(tab || state.tabs[1]);
   $('#app').innerHTML = `${tabBar()}<div class="app-content">${content}</div>${settingsPanel()}`;
@@ -207,6 +220,8 @@ function renderSettingsOverlay() {
 
 function closeSettings() {
   state.settingsOpen = false;
+  state.settingsDraft = null;
+  document.documentElement.dataset.theme = state.settings.theme || 'dark';
   document.querySelector('[data-settings-backdrop]')?.remove();
 }
 
@@ -221,23 +236,43 @@ async function refreshLibrary() {
   if (activeTab()?.type === 'library') render();
 }
 function newTab() { const tab = { id: id(), type: 'new', title: 'New tab' }; state.tabs.push(tab); state.activeId = tab.id; render(); }
-function closeTab(tabId) { if (tabId === 'library') return; const index = state.tabs.findIndex(tab => tab.id === tabId); state.tabs.splice(index, 1); state.activeId = state.tabs[Math.max(0, index - 1)]?.id || 'library'; render(); }
+function closeTab(tabId) {
+  if (tabId === 'library') return;
+  const index = state.tabs.findIndex(tab => tab.id === tabId);
+  state.tabs.splice(index, 1);
+  state.selections.delete(tabId);
+  state.filters.delete(tabId);
+  state.collapsed.delete(tabId);
+  state.importDrafts.delete(tabId);
+  state.activeId = state.tabs[Math.max(0, index - 1)]?.id || 'library';
+  render();
+}
 
 async function importRemote() {
+  const tab = activeTab();
+  if (!tab) return;
   const input = $('#archive-url')?.value || ''; const headers = $('#custom-headers')?.value || '';
   state.importBusy = true; render();
   try {
     const archive = await invoke('import_archive', { request: { input, headers } });
-    const tab = activeTab(); tab.type = 'archive'; tab.title = archive.name; tab.archive = archive;
-    state.selections.set(tab.id, new Set()); state.filters.set(tab.id, ''); state.importDrafts.delete(tab.id);
+    if (state.tabs.includes(tab)) {
+      tab.type = 'archive'; tab.title = archive.name; tab.archive = archive;
+      state.selections.set(tab.id, new Set()); state.filters.set(tab.id, ''); state.collapsed.set(tab.id, new Set()); state.importDrafts.delete(tab.id);
+    }
     state.importBusy = false; render(); toast(`${archive.entries.filter(entry => entry.kind === 'file').length.toLocaleString()} files indexed — no file data downloaded.`, 'success');
   } catch (error) { state.importBusy = false; render(); toast(String(error), 'error'); }
 }
 async function importLocal() {
+  const tab = activeTab();
+  if (!tab) return;
   try {
     const path = await invoke('select_local_archive'); if (!path) return;
     state.importBusy = true; render(); const archive = await invoke('import_local_archive', { path });
-    const tab = activeTab(); tab.type = 'archive'; tab.title = archive.name; tab.archive = archive; state.selections.set(tab.id, new Set()); state.filters.set(tab.id, ''); state.importDrafts.delete(tab.id); state.importBusy = false; render();
+    if (state.tabs.includes(tab)) {
+      tab.type = 'archive'; tab.title = archive.name; tab.archive = archive;
+      state.selections.set(tab.id, new Set()); state.filters.set(tab.id, ''); state.collapsed.set(tab.id, new Set()); state.importDrafts.delete(tab.id);
+    }
+    state.importBusy = false; render();
     toast(`Local archive indexed: ${archive.name}`, 'success');
   } catch (error) { state.importBusy = false; render(); toast(String(error), 'error'); }
 }
@@ -247,7 +282,8 @@ async function queueSelection(tabId) {
   try { const items = await invoke('queue_downloads', { request: { archiveId: tab.archive.id, paths } }); await refreshLibrary(); toast(`${items.length} ${items.length === 1 ? 'file' : 'files'} added to the sequential queue.`, 'success'); } catch (error) { toast(String(error), 'error'); }
 }
 async function saveSettings(form) {
-  const next = { ...state.settings, chunkMib: Number(new FormData(form).get('chunkMib')), speedLimitMbps: Number(new FormData(form).get('speedLimitMbps')) };
+  const base = state.settingsDraft || state.settings;
+  const next = { ...base, chunkMib: Number(new FormData(form).get('chunkMib')), speedLimitMbps: Number(new FormData(form).get('speedLimitMbps')) };
   try { state.settings = await invoke('save_settings', { settings: next }); closeSettings(); toast('Transfer settings saved.', 'success'); } catch (error) { toast(String(error), 'error'); }
 }
 
@@ -264,15 +300,30 @@ document.addEventListener('input', event => {
       state.importDrafts.set(tab.id, draft);
     }
   }
-  if (event.target.matches('#settings-form [name="chunkMib"]')) state.settings.chunkMib = Number(event.target.value);
-  if (event.target.matches('#settings-form [name="speedLimitMbps"]')) state.settings.speedLimitMbps = Number(event.target.value);
-  if (event.target.matches('[data-filter]')) { state.filters.set(event.target.dataset.filter, event.target.value.toLowerCase()); render(); $('#app [data-filter]')?.focus(); }
-  if (event.target.matches('[data-proxy-url]')) { const proxy = state.settings.proxies.find(item => item.id === event.target.dataset.proxyUrl); if (proxy) proxy.url = event.target.value; }
+  if (event.target.matches('#settings-form [name="chunkMib"]') && state.settingsDraft) state.settingsDraft.chunkMib = Number(event.target.value);
+  if (event.target.matches('#settings-form [name="speedLimitMbps"]') && state.settingsDraft) state.settingsDraft.speedLimitMbps = Number(event.target.value);
+  if (event.target.matches('[data-filter]')) {
+    const tabId = event.target.dataset.filter;
+    state.filters.set(tabId, event.target.value);
+    const tab = archiveTab(tabId);
+    const tree = $('#app .file-tree');
+    if (tab && tree) {
+      tree.innerHTML = archiveTreeHtml(tab);
+      tree.querySelectorAll('[data-partial="true"]').forEach(box => box.indeterminate = true);
+    }
+  }
+  if (event.target.matches('[data-proxy-url]') && state.settingsDraft) {
+    const proxy = state.settingsDraft.proxies.find(item => item.id === event.target.dataset.proxyUrl);
+    if (proxy) proxy.url = event.target.value;
+  }
 });
 document.addEventListener('change', event => {
   if (event.target.matches('[data-file-select]')) { const tab = activeTab(); const set = state.selections.get(tab.id) || new Set(); event.target.checked ? set.add(event.target.dataset.fileSelect) : set.delete(event.target.dataset.fileSelect); state.selections.set(tab.id, set); render(); }
   if (event.target.matches('[data-folder-select]')) { const tab = activeTab(); const node = folderTree(tab.archive.entries); let target = node; event.target.dataset.folderSelect.split('/').forEach(part => target = target?.folders.get(part)); const set = state.selections.get(tab.id) || new Set(); const paths = target ? descendantPaths(target) : []; paths.forEach(path => event.target.checked ? set.add(path) : set.delete(path)); state.selections.set(tab.id, set); render(); }
-  if (event.target.matches('[data-proxy-enabled]')) { const proxy = state.settings.proxies.find(item => item.id === event.target.dataset.proxyEnabled); if (proxy) proxy.enabled = event.target.checked; }
+  if (event.target.matches('[data-proxy-enabled]') && state.settingsDraft) {
+    const proxy = state.settingsDraft.proxies.find(item => item.id === event.target.dataset.proxyEnabled);
+    if (proxy) proxy.enabled = event.target.checked;
+  }
 });
 document.addEventListener('click', event => {
   if (!(event.target instanceof Element)) return;
@@ -281,23 +332,47 @@ document.addEventListener('click', event => {
   if (target.closest('button, a')) event.preventDefault();
   if (target.dataset.tab) { state.activeId = target.dataset.tab; render(); return; }
   if (target.dataset.closeTab) { closeTab(target.dataset.closeTab); return; }
-  if (target.dataset.folderToggle) { const row = target.closest('.tree-folder'); row?.classList.toggle('collapsed'); return; }
-  if (target.dataset.theme) {
-    state.settings.theme = target.dataset.theme;
-    document.documentElement.dataset.theme = state.settings.theme;
-    document.querySelectorAll('[data-theme]').forEach(button => button.classList.toggle('selected', button.dataset.theme === state.settings.theme));
+  if (target.dataset.folderToggle) {
+    const folder = target.dataset.folderToggle;
+    const tab = activeTab();
+    if (tab?.type === 'archive') {
+      const collapsed = state.collapsed.get(tab.id) || new Set();
+      const row = target.closest('.tree-folder');
+      const isCollapsed = row?.classList.toggle('collapsed');
+      if (isCollapsed) collapsed.add(folder); else collapsed.delete(folder);
+      state.collapsed.set(tab.id, collapsed);
+    }
     return;
   }
-  if (target.dataset.removeProxy) { state.settings.proxies = state.settings.proxies.filter(item => item.id !== target.dataset.removeProxy); renderSettingsOverlay(); return; }
+  if (target.dataset.theme && state.settingsDraft) {
+    state.settingsDraft.theme = target.dataset.theme;
+    document.documentElement.dataset.theme = state.settingsDraft.theme;
+    document.querySelectorAll('[data-theme]').forEach(button => button.classList.toggle('selected', button.dataset.theme === state.settingsDraft.theme));
+    return;
+  }
+  if (target.dataset.removeProxy && state.settingsDraft) {
+    state.settingsDraft.proxies = state.settingsDraft.proxies.filter(item => item.id !== target.dataset.removeProxy);
+    renderSettingsOverlay();
+    return;
+  }
   switch (target.dataset.action) {
     case 'new-tab': newTab(); break;
-    case 'settings': state.settingsOpen = true; renderSettingsOverlay(); break;
+    case 'settings':
+      state.settingsDraft = structuredClone(state.settings);
+      state.settingsOpen = true;
+      renderSettingsOverlay();
+      break;
     case 'close-settings': closeSettings(); break;
     case 'local-import': importLocal(); break;
     case 'select-all': { const tab = archiveTab(target.dataset.archiveTab); state.selections.set(tab.id, new Set(tab.archive.entries.filter(entry => entry.kind === 'file').map(entry => entry.path))); render(); break; }
     case 'clear-selection': state.selections.set(target.dataset.archiveTab, new Set()); render(); break;
     case 'queue-selection': queueSelection(target.dataset.archiveTab); break;
-    case 'add-proxy': state.settings.proxies.push({ id: id(), url: '', enabled: true }); renderSettingsOverlay(); break;
+    case 'add-proxy':
+      if (state.settingsDraft) {
+        state.settingsDraft.proxies.push({ id: id(), url: '', enabled: true });
+        renderSettingsOverlay();
+      }
+      break;
   }
 });
 

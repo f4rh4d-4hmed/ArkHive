@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -62,6 +62,7 @@ struct ArchiveInfo {
     id: String,
     name: String,
     source_label: String,
+    source_type: String,
     format: String,
     version: String,
     total_size: u64,
@@ -89,6 +90,7 @@ struct HttpSource {
     url: String,
     headers: Vec<(String, String)>,
     proxy: Option<String>,
+    client: Option<Client>,
 }
 
 #[derive(Clone)]
@@ -148,11 +150,16 @@ struct QueueRequest {
     paths: Vec<String>,
 }
 
+#[derive(Default)]
+struct QueueState {
+    items: VecDeque<String>,
+    running: bool,
+}
+
 struct AppState {
     archives: RwLock<HashMap<String, ArchiveSession>>,
     downloads: Mutex<Vec<DownloadRecord>>,
-    queue: Mutex<VecDeque<String>>,
-    queue_running: AtomicBool,
+    queue: Mutex<QueueState>,
     settings: Mutex<Settings>,
     proxy_turn: AtomicUsize,
 }
@@ -162,16 +169,46 @@ impl Default for AppState {
         Self {
             archives: RwLock::new(HashMap::new()),
             downloads: Mutex::new(vec![]),
-            queue: Mutex::new(VecDeque::new()),
-            queue_running: AtomicBool::new(false),
+            queue: Mutex::new(QueueState::default()),
             settings: Mutex::new(Settings::default()),
             proxy_turn: AtomicUsize::new(0),
         }
     }
 }
 
+impl AppState {
+    fn load() -> Self {
+        Self {
+            settings: Mutex::new(load_settings()),
+            ..Self::default()
+        }
+    }
+}
+
+fn settings_path() -> Option<PathBuf> {
+    dirs_next::config_dir().map(|dir| dir.join("ArkHive").join("settings.json"))
+}
+
+fn load_settings() -> Settings {
+    let Some(path) = settings_path() else { return Settings::default(); };
+    let Ok(raw) = std::fs::read_to_string(path) else { return Settings::default(); };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn persist_settings(settings: &Settings) -> Result<()> {
+    let Some(path) = settings_path() else { return Ok(()); };
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| ArkError::Message(format!("could not serialize settings: {e}")))?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
 impl HttpSource {
     fn client(&self) -> Result<Client> {
+        if let Some(client) = &self.client {
+            return Ok(client.clone());
+        }
         let mut headers = HeaderMap::new();
         for (key, value) in &self.headers {
             let name = HeaderName::from_bytes(key.trim().as_bytes())
@@ -192,6 +229,11 @@ impl HttpSource {
                 .map_err(|e| ArkError::Message(format!("invalid proxy URL: {e}")))?);
         }
         builder.build().map_err(ArkError::from)
+    }
+
+    fn with_cached_client(&self) -> Result<Self> {
+        let client = self.client()?;
+        Ok(Self { client: Some(client), ..self.clone() })
     }
 }
 
@@ -259,9 +301,20 @@ impl ArchiveSource {
         }
     }
 
+    fn with_client(&self) -> Result<Self> {
+        match self {
+            Self::Http(http) => Ok(Self::Http(http.with_cached_client()?)),
+            Self::Local(path) => Ok(Self::Local(path.clone())),
+        }
+    }
+
     fn with_proxy(&self, proxy: Option<String>) -> Self {
         match self {
-            Self::Http(http) => Self::Http(HttpSource { proxy, ..http.clone() }),
+            Self::Http(http) => {
+                let effective = proxy.or_else(|| http.proxy.clone());
+                let client = if effective == http.proxy { http.client.clone() } else { None };
+                Self::Http(HttpSource { proxy: effective, client, ..http.clone() })
+            }
             Self::Local(path) => Self::Local(path.clone()),
         }
     }
@@ -293,36 +346,108 @@ fn parse_headers(text: &str) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn curl_option_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-X" | "--request"
+            | "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "--data-ascii" | "--json"
+            | "-o" | "--output"
+            | "-c" | "--cookie-jar"
+            | "-m" | "--max-time"
+            | "--connect-timeout"
+            | "--retry" | "--retry-delay" | "--retry-max-time"
+            | "-w" | "--write-out"
+            | "-F" | "--form" | "--form-string"
+            | "-T" | "--upload-file"
+            | "-U" | "--proxy-user"
+            | "-E" | "--cert" | "--key" | "--cacert" | "--capath" | "--pass"
+            | "--resolve" | "--connect-to" | "--interface" | "--limit-rate"
+            | "-r" | "--range"
+            | "-D" | "--dump-header"
+            | "-K" | "--config"
+            | "-C" | "--continue-at"
+            | "--max-redirs" | "--proto" | "--proto-redir" | "--oauth2-bearer"
+    )
+}
+
 fn parse_import(input: &str, manual_headers: &str) -> Result<ArchiveSource> {
     let input = input.trim();
     if input.is_empty() { return Err(ArkError::Message("paste an archive URL or a cURL command first".into())); }
-    if !input.to_ascii_lowercase().starts_with("curl") {
-        return Ok(ArchiveSource::Http(HttpSource { url: input.to_string(), headers: parse_headers(manual_headers)?, proxy: None }));
+    let first_word = input.split_whitespace().next().unwrap_or("");
+    if !first_word.eq_ignore_ascii_case("curl") && !first_word.eq_ignore_ascii_case("curl.exe") {
+        return Ok(ArchiveSource::Http(HttpSource { url: input.to_string(), headers: parse_headers(manual_headers)?, proxy: None, client: None }));
     }
     let tokens = shell_words::split(input).map_err(|_| ArkError::Message("could not parse that cURL command; check its quotes".into()))?;
     let mut headers = parse_headers(manual_headers)?;
     let mut url = None;
     let mut proxy = None;
+    let mut end_of_options = false;
     let mut i = 1;
     while i < tokens.len() {
         let token = &tokens[i];
         let take = |i: &mut usize| -> Option<String> { *i += 1; tokens.get(*i).cloned() };
-        if token == "-H" || token == "--header" {
+        if end_of_options {
+            if url.is_none() { url = Some(token.clone()); }
+        } else if token == "--" {
+            end_of_options = true;
+        } else if token == "-H" || token == "--header" {
             let header = take(&mut i).ok_or_else(|| ArkError::Message("cURL -H is missing a value".into()))?;
             headers.extend(parse_headers(&header)?);
         } else if let Some(header) = token.strip_prefix("--header=") {
             headers.extend(parse_headers(header)?);
+        } else if token == "-A" || token == "--user-agent" {
+            let ua = take(&mut i).ok_or_else(|| ArkError::Message("cURL -A is missing a value".into()))?;
+            headers.push(("User-Agent".into(), ua));
+        } else if let Some(ua) = token.strip_prefix("--user-agent=") {
+            headers.push(("User-Agent".into(), ua.to_string()));
+        } else if token == "-b" || token == "--cookie" {
+            let cookie = take(&mut i).ok_or_else(|| ArkError::Message("cURL -b is missing a value".into()))?;
+            headers.push(("Cookie".into(), cookie));
+        } else if let Some(cookie) = token.strip_prefix("--cookie=") {
+            headers.push(("Cookie".into(), cookie.to_string()));
+        } else if token == "-e" || token == "--referer" {
+            let referer = take(&mut i).ok_or_else(|| ArkError::Message("cURL -e is missing a value".into()))?;
+            headers.push(("Referer".into(), referer));
+        } else if let Some(referer) = token.strip_prefix("--referer=") {
+            headers.push(("Referer".into(), referer.to_string()));
+        } else if token == "-u" || token == "--user" {
+            let user = take(&mut i).ok_or_else(|| ArkError::Message("cURL -u is missing a value".into()))?;
+            headers.push(("Authorization".into(), format!("Basic {}", base64_encode(user.as_bytes()))));
+        } else if let Some(user) = token.strip_prefix("--user=") {
+            headers.push(("Authorization".into(), format!("Basic {}", base64_encode(user.as_bytes()))));
         } else if token == "-x" || token == "--proxy" {
             proxy = take(&mut i);
         } else if let Some(value) = token.strip_prefix("--proxy=") {
             proxy = Some(value.to_string());
+        } else if token == "--url" {
+            url = take(&mut i);
+        } else if let Some(value) = token.strip_prefix("--url=") {
+            url = Some(value.to_string());
+        } else if curl_option_takes_value(token) {
+            let _ = take(&mut i);
         } else if !token.starts_with('-') && url.is_none() {
             url = Some(token.clone());
         }
         i += 1;
     }
     let url = url.ok_or_else(|| ArkError::Message("no URL was found in the cURL command".into()))?;
-    Ok(ArchiveSource::Http(HttpSource { url, headers, proxy }))
+    Ok(ArchiveSource::Http(HttpSource { url, headers, proxy, client: None }))
 }
 
 fn le_u16(buf: &[u8], at: usize) -> Result<u16> {
@@ -423,14 +548,11 @@ async fn index_zip(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<Archive
         }
         let path = clean_entry_path(&name);
         let kind = if name.ends_with('/') { "folder" } else { "file" };
-        let header = source.read_range(local_offset + shift, 30).await?;
-        if header.len() < 30 || &header[0..4] != ZIP_LOCAL { return Err(ArkError::Message(format!("local header is missing for '{path}'"))); }
-        let local_name_len = le_u16(&header, 26)? as u64;
-        let local_extra_len = le_u16(&header, 28)? as u64;
-        let data_offset = local_offset + shift + 30 + local_name_len + local_extra_len;
         let encrypted = flags & 1 != 0;
         if method == 99 { method = 99; }
-        entries.push(ArchiveEntry { path, kind: kind.into(), size: unpacked, packed_size: packed, method: zip_method_name(method).into(), method_code: method, header_offset: local_offset + shift, header_size: 30 + local_name_len + local_extra_len, data_offset, encrypted, crc32: Some(crc) });
+        // Defer reading each entry's local file header until download time so
+        // remote indexing does not issue one HTTP request per entry.
+        entries.push(ArchiveEntry { path, kind: kind.into(), size: unpacked, packed_size: packed, method: zip_method_name(method).into(), method_code: method, header_offset: local_offset + shift, header_size: 0, data_offset: 0, encrypted, crc32: Some(crc) });
         pos = end;
     }
     let warning = if entries.len() as u64 != entries_count { Some(format!("central directory advertises {entries_count} entries, but {} were readable", entries.len())) } else { None };
@@ -465,7 +587,7 @@ fn parse_rar_block(data: &[u8], offset: u64) -> Result<RarBlock> {
     let mut p = 0;
     let kind = read_vint(body, &mut p)?;
     let flags = read_vint(body, &mut p)?;
-    // Split-volume file data: general header flags 0x08 = data continues in next volume, 0x10 = data starts in previous volume.
+    // Split-volume file data: general header flags 0x10 = data continues in next volume, 0x08 = data starts in previous volume.
     if flags & (0x08 | 0x10) != 0 { return Err(ArkError::Message("split RAR5 volumes are not supported".into())); }
     let extra_size = if flags & 1 != 0 { read_vint(body, &mut p)? as usize } else { 0 };
     let data_size = if flags & 2 != 0 { read_vint(body, &mut p)? } else { 0 };
@@ -509,15 +631,17 @@ fn parse_rar_block(data: &[u8], offset: u64) -> Result<RarBlock> {
 }
 
 async fn read_rar_block(source: &ArchiveSource, offset: u64, total: u64) -> Result<RarBlock> {
-    let initial = source.read_range(offset, ((total - offset).min(64 * 1024)) as usize).await?;
-    match parse_rar_block(&initial, offset) {
-        Ok(block) => Ok(block),
-        Err(error) if error.to_string().contains("truncated") => {
-            let larger = source.read_range(offset, ((total - offset).min(MAX_HEADER as u64 + 16)) as usize).await?;
-            parse_rar_block(&larger, offset)
+    let remaining = total - offset;
+    for cap in [512u64, 64 * 1024, MAX_HEADER as u64 + 16] {
+        let len = remaining.min(cap) as usize;
+        let buf = source.read_range(offset, len).await?;
+        match parse_rar_block(&buf, offset) {
+            Ok(block) => return Ok(block),
+            Err(error) if error.to_string().contains("truncated") && (len as u64) < remaining && cap < MAX_HEADER as u64 + 16 => continue,
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(error),
     }
+    Err(ArkError::Message("truncated RAR5 header block".into()))
 }
 
 async fn index_rar5(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<ArchiveEntry>, String, Option<String>, bool, u64)> {
@@ -550,21 +674,25 @@ async fn index_rar5(source: &ArchiveSource, probe: &Probe) -> Result<(Vec<Archiv
 }
 
 async fn build_index(source: &ArchiveSource) -> Result<ArchiveSession> {
+    let source = source.with_client()?;
     let probe = source.probe().await?;
     if probe.size < 8 { return Err(ArkError::Message("archive is too small".into())); }
     let head = source.read_range(0, probe.size.min(4096) as usize).await?;
     let (format, version, entries, warning, solid, rar_main_end) = if head.starts_with(RAR5_SIGNATURE) {
-        let (entries, version, warning, solid, main_end) = index_rar5(source, &probe).await?;
+        let (entries, version, warning, solid, main_end) = index_rar5(&source, &probe).await?;
         ("RAR5".into(), version, entries, warning, solid, Some(main_end))
     } else if head.starts_with(RAR4_SIGNATURE) {
         return Err(ArkError::Message("RAR4 and older archives are not supported; ArkHive requires RAR5".into()));
     } else {
-        let (entries, version, warning) = index_zip(source, &probe).await?;
+        let (entries, version, warning) = index_zip(&source, &probe).await?;
         ("ZIP".into(), version, entries, warning, false, None)
     };
-    let name = match source { ArchiveSource::Http(http) => url_name(&http.url), ArchiveSource::Local(path) => path.file_name().unwrap_or_default().to_string_lossy().to_string() };
-    let info = ArchiveInfo { id: Uuid::new_v4().to_string(), name, source_label: probe.label, format, version, total_size: probe.size, range_supported: probe.range_supported, entries, warning };
-    Ok(ArchiveSession { info, source: source.clone(), is_solid_rar: solid, rar_main_end })
+    let (name, source_type) = match &source {
+        ArchiveSource::Http(http) => (url_name(&http.url), "remote".to_string()),
+        ArchiveSource::Local(path) => (path.file_name().unwrap_or_default().to_string_lossy().to_string(), "local".to_string()),
+    };
+    let info = ArchiveInfo { id: Uuid::new_v4().to_string(), name, source_label: probe.label, source_type, format, version, total_size: probe.size, range_supported: probe.range_supported, entries, warning };
+    Ok(ArchiveSession { info, source, is_solid_rar: solid, rar_main_end })
 }
 
 #[tauri::command]
@@ -603,6 +731,7 @@ async fn save_settings(settings: Settings, state: State<'_, AppState>) -> std::r
             return Err(format!("proxy '{}' must begin with http://, https://, or socks5://", proxy.url));
         }
     }
+    persist_settings(&settings).map_err(|e| e.to_string())?;
     *state.settings.lock().await = settings.clone();
     Ok(settings)
 }
@@ -621,15 +750,20 @@ async fn queue_downloads(request: QueueRequest, app: AppHandle, state: State<'_,
     let wanted: std::collections::HashSet<_> = request.paths.into_iter().collect();
     let mut created = vec![];
     let mut records = state.downloads.lock().await;
+    let mut queue = state.queue.lock().await;
     for entry in session.info.entries.iter().filter(|entry| entry.kind == "file" && wanted.contains(&entry.path)) {
         if records.iter().any(|record| record.archive_id == session.info.id && record.path == entry.path && record.status != "failed") { continue; }
         let record = DownloadRecord { id: Uuid::new_v4().to_string(), archive_id: session.info.id.clone(), archive_name: session.info.name.clone(), path: entry.path.clone(), size: entry.size, downloaded: 0, status: "queued".into(), error: None };
-        state.queue.lock().await.push_back(record.id.clone());
-        created.push(record.clone()); records.push(record);
+        queue.items.push_back(record.id.clone());
+        created.push(record.clone());
+        records.push(record);
     }
+    let should_start = !created.is_empty() && !queue.running;
+    if should_start { queue.running = true; }
+    drop(queue);
     drop(records);
     let _ = app.emit("library-changed", ());
-    if !created.is_empty() && !state.queue_running.swap(true, Ordering::AcqRel) {
+    if should_start {
         let app_clone = app.clone();
         tauri::async_runtime::spawn(async move { process_queue(app_clone).await; });
     }
@@ -652,8 +786,13 @@ async fn update_record(app: &AppHandle, state: &AppState, id: &str, action: impl
 async fn process_queue(app: AppHandle) {
     loop {
         let state = app.state::<AppState>();
-        let id = { state.queue.lock().await.pop_front() };
-        let Some(id) = id else { state.queue_running.store(false, Ordering::Release); return; };
+        let id = {
+            let mut queue = state.queue.lock().await;
+            match queue.items.pop_front() {
+                Some(id) => id,
+                None => { queue.running = false; return; }
+            }
+        };
         let record = { state.downloads.lock().await.iter().find(|record| record.id == id).cloned() };
         let Some(record) = record else { continue; };
         let session = { state.archives.read().await.get(&record.archive_id).cloned() };
@@ -687,28 +826,52 @@ fn output_path(root: &Path, archive_name: &str, entry_path: &str) -> Result<Path
     Ok(output)
 }
 
-async fn fetch_range_to_file<F>(source: &ArchiveSource, start: u64, len: u64, path: &Path, chunk: usize, speed_mbps: u32, mut on_progress: F) -> Result<()>
-where F: FnMut(u64) + Send {
-    if let Some(parent) = path.parent() { tokio::fs::create_dir_all(parent).await?; }
-    let partial = path.with_extension(format!("{}.arkpart", path.extension().and_then(|v| v.to_str()).unwrap_or("part")));
-    let mut file = tokio::fs::File::create(&partial).await?;
-    let mut offset = 0u64;
-    let started = Instant::now();
-    while offset < len {
-        let take = (len - offset).min(chunk as u64) as usize;
-        let bytes = source.read_range(start + offset, take).await?;
-        file.write_all(&bytes).await?;
-        offset += bytes.len() as u64;
-        on_progress(offset);
-        if speed_mbps > 0 {
-            let theoretical = Duration::from_secs_f64(offset as f64 / (speed_mbps as f64 * 1024.0 * 1024.0));
-            if theoretical > started.elapsed() { tokio::time::sleep(theoretical - started.elapsed()).await; }
-        }
+fn unique_output_path(path: PathBuf) -> PathBuf {
+    if !path.exists() { return path; }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = path.extension().and_then(|e| e.to_str());
+    for n in 1.. {
+        let name = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() { return candidate; }
     }
-    file.flush().await?;
-    drop(file);
-    tokio::fs::rename(partial, path).await?;
-    Ok(())
+    unreachable!()
+}
+
+fn temp_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("part");
+    path.with_extension(format!("{ext}.{suffix}"))
+}
+
+async fn fetch_range_to_temp<F>(source: &ArchiveSource, start: u64, len: u64, partial: &Path, chunk: usize, speed_mbps: u32, mut on_progress: F) -> Result<()>
+where F: FnMut(u64) + Send {
+    if let Some(parent) = partial.parent() { tokio::fs::create_dir_all(parent).await?; }
+    let result = async {
+        let mut file = tokio::fs::File::create(partial).await?;
+        let mut offset = 0u64;
+        let started = Instant::now();
+        while offset < len {
+            let take = (len - offset).min(chunk as u64) as usize;
+            let bytes = source.read_range(start + offset, take).await?;
+            file.write_all(&bytes).await?;
+            offset += bytes.len() as u64;
+            on_progress(offset);
+            if speed_mbps > 0 {
+                let theoretical = Duration::from_secs_f64(offset as f64 / (speed_mbps as f64 * 1024.0 * 1024.0));
+                if theoretical > started.elapsed() { tokio::time::sleep(theoretical - started.elapsed()).await; }
+            }
+        }
+        file.flush().await?;
+        Ok(())
+    }.await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(partial).await;
+    }
+    result
 }
 
 async fn verify_crc(path: PathBuf, expected: Option<u32>) -> Result<()> {
@@ -724,66 +887,91 @@ async fn verify_crc(path: PathBuf, expected: Option<u32>) -> Result<()> {
 }
 
 async fn inflate_deflate(packed: PathBuf, output: PathBuf, expected_size: u64, expected_crc: Option<u32>) -> Result<()> {
+    let temp = temp_sibling(&output, "arkinflate");
     let packed_for_decode = packed.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    let temp_for_decode = temp.clone();
+    let decode_result = tokio::task::spawn_blocking(move || -> Result<()> {
         use flate2::read::DeflateDecoder;
         let input = std::fs::File::open(&packed_for_decode)?;
         let mut decoder = DeflateDecoder::new(input);
-        let mut file = std::fs::File::create(&output)?;
+        let mut file = std::fs::File::create(&temp_for_decode)?;
         let mut hasher = Hasher::new(); let mut total = 0u64; let mut buffer = [0u8; 128 * 1024];
         loop { let n = decoder.read(&mut buffer).map_err(|e| ArkError::Message(format!("deflate decode failed: {e}")))?; if n == 0 { break; } file.write_all(&buffer[..n])?; hasher.update(&buffer[..n]); total += n as u64; }
+        file.flush()?;
         if total != expected_size { return Err(ArkError::Message(format!("decoded ZIP size mismatch ({total} vs {expected_size})"))); }
         if let Some(crc) = expected_crc { if hasher.finalize() != crc { return Err(ArkError::Message("CRC check failed after ZIP decompression".into())); } }
         Ok(())
-    }).await.map_err(|e| ArkError::Message(e.to_string()))??;
-    let _ = tokio::fs::remove_file(packed).await;
+    }).await.map_err(|e| ArkError::Message(e.to_string())).and_then(|r| r);
+    let _ = tokio::fs::remove_file(&packed).await;
+    if let Err(err) = decode_result {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(err);
+    }
+    if let Err(err) = tokio::fs::rename(&temp, &output).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(err.into());
+    }
     Ok(())
 }
 
 async fn extract_rar_with_unrar(source: &ArchiveSource, entry: &ArchiveEntry, archive_name: &str, output: &Path, _settings: &Settings, solid: bool, main_end: u64, progress: impl Fn(u64)) -> Result<()> {
     if solid { return Err(ArkError::Message("solid RAR extraction needs preceding archive data and is intentionally not fetched blindly; select a non-solid RAR or extract with a full archive tool".into())); }
+    let run_id = Uuid::new_v4();
     let fragment_dir = output.parent().unwrap_or_else(|| Path::new(".")).join(".arkhive-fragments");
     tokio::fs::create_dir_all(&fragment_dir).await?;
-    let fragment = fragment_dir.join(format!("{}-{}.rar", Uuid::new_v4(), archive_name));
-    let main = source.read_range(0, main_end as usize).await?;
-    let file_block = source.read_range(entry.header_offset, (entry.header_size + entry.packed_size) as usize).await?;
-    let mut output_file = tokio::fs::File::create(&fragment).await?;
-    output_file.write_all(RAR5_SIGNATURE).await?;
-    output_file.write_all(&main[RAR5_SIGNATURE.len()..]).await?;
-    output_file.write_all(&file_block).await?;
-    // Valid RAR5 end block: CRC32 of size/type/flags/end-flags + block body.
-    let end_body = [3u8, 5, 0, 0]; let mut hasher = Hasher::new(); hasher.update(&end_body); output_file.write_all(&hasher.finalize().to_le_bytes()).await?; output_file.write_all(&end_body).await?;
-    output_file.flush().await?; drop(output_file);
-    progress(entry.packed_size);
-    // `unrar x` keeps the entry's internal path, so extract into the archive's
-    // root folder (the destination already includes the entry path) and then
-    // verify the expected file was produced.
-    let archive_root = {
-        let mut root = output.to_path_buf();
-        for _ in Path::new(&entry.path).components().filter(|c| matches!(c, Component::Normal(_))) {
-            if !root.pop() { break; }
+    let fragment = fragment_dir.join(format!("{run_id}-{archive_name}.rar"));
+    let extract_dir = fragment_dir.join(format!("{run_id}-out"));
+    let result: Result<()> = async {
+        let main = source.read_range(0, main_end as usize).await?;
+        let file_block = source.read_range(entry.header_offset, (entry.header_size + entry.packed_size) as usize).await?;
+        let mut output_file = tokio::fs::File::create(&fragment).await?;
+        output_file.write_all(RAR5_SIGNATURE).await?;
+        output_file.write_all(&main[RAR5_SIGNATURE.len()..]).await?;
+        output_file.write_all(&file_block).await?;
+        // Valid RAR5 end block: CRC32 of size/type/flags/end-flags + block body.
+        let end_body = [3u8, 5, 0, 0]; let mut hasher = Hasher::new(); hasher.update(&end_body); output_file.write_all(&hasher.finalize().to_le_bytes()).await?; output_file.write_all(&end_body).await?;
+        output_file.flush().await?; drop(output_file);
+        progress(entry.packed_size);
+        // Extract into a unique temporary folder so `unrar x` keeps internal
+        // paths without overwriting an existing file at `output`.
+        tokio::fs::create_dir_all(&extract_dir).await?;
+        let status = tokio::process::Command::new("unrar").arg("x").arg("-o+").arg("-idq").arg(&fragment).arg(&extract_dir).output().await
+            .map_err(|_| ArkError::Message("compressed RAR5 extraction requires the `unrar` executable on PATH; stored RAR files work without it".into()))?;
+        if !status.status.success() {
+            return Err(ArkError::Message(format!("unrar failed: {}", String::from_utf8_lossy(&status.stderr).trim())));
         }
-        root
-    };
-    tokio::fs::create_dir_all(&archive_root).await?;
-    let result = tokio::process::Command::new("unrar").arg("x").arg("-o+").arg("-idq").arg(&fragment).arg(&archive_root).output().await;
+        let mut produced = extract_dir.clone();
+        for part in Path::new(&entry.path).components() {
+            if let Component::Normal(name) = part { produced.push(name); }
+        }
+        if !tokio::fs::try_exists(&produced).await.unwrap_or(false) {
+            return Err(ArkError::Message(format!("unrar reported success but did not produce the expected file '{}'", produced.display())));
+        }
+        if let Some(parent) = output.parent() { tokio::fs::create_dir_all(parent).await?; }
+        tokio::fs::rename(&produced, output).await?;
+        Ok(())
+    }.await;
     let _ = tokio::fs::remove_file(&fragment).await;
-    match result {
-        Ok(result) if result.status.success() => {
-            if !tokio::fs::try_exists(&output).await.unwrap_or(false) {
-                return Err(ArkError::Message(format!("unrar reported success but did not produce the expected file '{}'", output.display())));
-            }
-            Ok(())
-        }
-        Ok(result) => Err(ArkError::Message(format!("unrar failed: {}", String::from_utf8_lossy(&result.stderr).trim()))),
-        Err(_) => Err(ArkError::Message("compressed RAR5 extraction requires the `unrar` executable on PATH; stored RAR files work without it".into())),
+    let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+    result
+}
+
+async fn resolve_zip_data_offset(source: &ArchiveSource, entry: &ArchiveEntry) -> Result<u64> {
+    if entry.data_offset != 0 { return Ok(entry.data_offset); }
+    let header = source.read_range(entry.header_offset, 30).await?;
+    if header.len() < 30 || &header[0..4] != ZIP_LOCAL {
+        return Err(ArkError::Message(format!("local header is missing for '{}'", entry.path)));
     }
+    let local_name_len = le_u16(&header, 26)? as u64;
+    let local_extra_len = le_u16(&header, 28)? as u64;
+    Ok(entry.header_offset + 30 + local_name_len + local_extra_len)
 }
 
 async fn download_entry(app: &AppHandle, id: &str, session: &ArchiveSession, source: &ArchiveSource, entry: &ArchiveEntry, settings: &Settings) -> Result<()> {
     if entry.encrypted { return Err(ArkError::Message("encrypted entries need a password workflow, which is not available yet".into())); }
+    let source = source.with_client()?;
     let root = downloads_root()?;
-    let output = output_path(&root, &session.info.name, &entry.path)?;
+    let output = unique_output_path(output_path(&root, &session.info.name, &entry.path)?);
     let chunk = (settings.chunk_mib.clamp(1, 64) as usize) * 1024 * 1024;
     let progress = |downloaded: u64| {
         let app = app.clone(); let id = id.to_string();
@@ -793,29 +981,49 @@ async fn download_entry(app: &AppHandle, id: &str, session: &ArchiveSession, sou
         });
     };
     if session.info.format == "ZIP" {
+        let data_offset = resolve_zip_data_offset(&source, entry).await?;
         match entry.method_code {
-            0 => { fetch_range_to_file(source, entry.data_offset, entry.packed_size, &output, chunk, settings.speed_limit_mbps, progress).await?; verify_crc(output, entry.crc32).await?; }
+            0 => {
+                let partial = temp_sibling(&output, "arkpart");
+                fetch_range_to_temp(&source, data_offset, entry.packed_size, &partial, chunk, settings.speed_limit_mbps, progress).await?;
+                if let Err(err) = verify_crc(partial.clone(), entry.crc32).await {
+                    let _ = tokio::fs::remove_file(&partial).await;
+                    return Err(err);
+                }
+                if let Err(err) = tokio::fs::rename(&partial, &output).await {
+                    let _ = tokio::fs::remove_file(&partial).await;
+                    return Err(err.into());
+                }
+            }
             8 => {
-                let packed = output.with_extension(format!("{}.arkpacked", output.extension().and_then(|s| s.to_str()).unwrap_or("zip")));
-                fetch_range_to_file(source, entry.data_offset, entry.packed_size, &packed, chunk, settings.speed_limit_mbps, progress).await?;
+                let packed = temp_sibling(&output, "arkpacked");
+                fetch_range_to_temp(&source, data_offset, entry.packed_size, &packed, chunk, settings.speed_limit_mbps, progress).await?;
                 if let Some(parent) = output.parent() { tokio::fs::create_dir_all(parent).await?; }
                 inflate_deflate(packed, output, entry.size, entry.crc32).await?;
             }
             _ => return Err(ArkError::Message(format!("ZIP method '{}' is indexed but extraction is not yet built in", entry.method))),
         }
     } else if entry.method_code == 0 {
-        fetch_range_to_file(source, entry.data_offset, entry.packed_size, &output, chunk, settings.speed_limit_mbps, progress).await?;
-        verify_crc(output, entry.crc32).await?;
+        let partial = temp_sibling(&output, "arkpart");
+        fetch_range_to_temp(&source, entry.data_offset, entry.packed_size, &partial, chunk, settings.speed_limit_mbps, progress).await?;
+        if let Err(err) = verify_crc(partial.clone(), entry.crc32).await {
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(err);
+        }
+        if let Err(err) = tokio::fs::rename(&partial, &output).await {
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(err.into());
+        }
     } else {
         let main_end = session.rar_main_end.ok_or_else(|| ArkError::Message("RAR5 main header was not retained by the index".into()))?;
-        extract_rar_with_unrar(source, entry, &session.info.name, &output, settings, session.is_solid_rar, main_end, progress).await?;
+        extract_rar_with_unrar(&source, entry, &session.info.name, &output, settings, session.is_solid_rar, main_end, progress).await?;
     }
     Ok(())
 }
 
 pub fn run() {
     tauri::Builder::default()
-        .manage(AppState::default())
+        .manage(AppState::load())
         .invoke_handler(tauri::generate_handler![import_archive, select_local_archive, import_local_archive, get_settings, save_settings, queue_downloads, get_library])
         .run(tauri::generate_context!())
         .expect("error while running ArkHive");
