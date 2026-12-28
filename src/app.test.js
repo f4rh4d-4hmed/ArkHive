@@ -130,3 +130,48 @@ describe('settings', () => {
     expect($('[name="chunkMib"]').value).toBe('4');
   });
 });
+
+describe('7z', () => {
+  const solid = {
+    ...archive, format: '7z', version: '7Z',
+    entries: [
+      { path: 'a.txt', kind: 'file', size: 1, method: 'LZMA2', block: 0, blockSize: 2048 },
+      { path: 'b.txt', kind: 'file', size: 1, method: 'LZMA2', block: 0, blockSize: 2048 },
+      { path: 'c.txt', kind: 'file', size: 1, method: 'LZMA2', block: 1, blockSize: 2048 }
+    ]
+  };
+
+  it('shows the fetch cost of solid entries and counts a shared block once', async () => {
+    replies.import_archive = () => structuredClone(solid);
+    await boot();
+    await openArchive();
+    expect($('.solid-cost').textContent).toBe('2.0 KB block');
+    for (const path of ['a.txt', 'b.txt']) click(`[data-file-select="${path}"]`);
+    expect($('.selection-summary > span').textContent).toContain('fetches 2.0 KB of solid data');
+    click('[data-file-select="c.txt"]');
+    expect($('.selection-summary > span').textContent).toContain('fetches 4.0 KB of solid data');
+  });
+});
+
+describe('library persistence', () => {
+  it('shows the format badge and clears stored data', async () => {
+    replies.get_library = () => [{ id: 'r1', archiveName: 'pack.7z', format: '7z', path: 'a.txt', size: 1, downloaded: 1, status: 'complete' }];
+    replies.clear_library = () => [];
+    await boot();
+    click('[data-tab="library"]');
+    expect($('.archive-root .format-chip').textContent).toBe('7z');
+    click('[data-action="settings"]');
+    click('[data-action="clear-library"]');
+    await vi.waitFor(() => expect($('.library-empty')).not.toBeNull());
+  });
+
+  it('saves the persistence toggle', async () => {
+    let saved;
+    replies.save_settings = ({ settings }) => { saved = settings; return settings; };
+    await boot();
+    click('[data-action="settings"]');
+    $('[name="persistLibrary"]').click();
+    click('#settings-form [type="submit"]');
+    await vi.waitFor(() => expect(saved?.persistLibrary).toBe(false));
+  });
+});

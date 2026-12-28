@@ -1,0 +1,92 @@
+//! Application state and its persistence.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}},
+    time::Duration,
+};
+
+use arkhive_core::{cache::IndexCache, config::{load_json, save_json, Settings}, library::Library, ArchiveSession};
+use tauri::{AppHandle, Manager};
+use tokio::sync::{Mutex, RwLock};
+
+#[derive(Default)]
+pub(crate) struct QueueState {
+    pub(crate) items: VecDeque<String>,
+    pub(crate) running: bool,
+}
+
+pub(crate) struct AppState {
+    pub(crate) archives: RwLock<HashMap<String, ArchiveSession>>,
+    pub(crate) library: Mutex<Library>,
+    pub(crate) queue: Mutex<QueueState>,
+    pub(crate) settings: Mutex<Settings>,
+    pub(crate) proxy_turn: AtomicUsize,
+    save_pending: AtomicBool,
+}
+
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    dirs_next::config_dir().map(|dir| dir.join("ArkHive"))
+}
+
+pub(crate) fn index_cache(settings: &Settings) -> Option<IndexCache> {
+    if !settings.persist_library { return None; }
+    dirs_next::cache_dir().map(|dir| IndexCache::new(dir.join("ArkHive").join("index")))
+}
+
+impl AppState {
+    pub(crate) fn load() -> Self {
+        let dir = config_dir();
+        let settings: Settings = dir.as_ref().map(|d| load_json(&d.join("settings.json"))).unwrap_or_default();
+        let mut library: Library = match &dir {
+            Some(dir) if settings.persist_library => load_json(&dir.join("library.json")),
+            _ => Library::default(),
+        };
+        let queued = library.resume();
+        Self {
+            archives: RwLock::default(),
+            library: Mutex::new(library),
+            queue: Mutex::new(QueueState { items: queued.into(), running: false }),
+            settings: Mutex::new(settings),
+            proxy_turn: AtomicUsize::new(0),
+            save_pending: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Writes the library (or removes it when the user has turned persistence off).
+fn write_library(library: &mut Library, persist: bool) {
+    let Some(path) = config_dir().map(|d| d.join("library.json")) else { return };
+    let result = if persist {
+        library.schema_version = 1;
+        library.prune();
+        save_json(&path, library)
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    };
+    if let Err(error) = result {
+        eprintln!("arkhive: could not save the library: {error}");
+    }
+}
+
+pub(crate) async fn save_library(state: &AppState) {
+    let persist = state.settings.lock().await.persist_library;
+    // The lock is held while writing, so an older snapshot can never overwrite a newer one.
+    write_library(&mut *state.library.lock().await, persist);
+}
+
+/// Saves at most once per 500 ms, however many changes arrive.
+pub(crate) fn mark_dirty(app: &AppHandle) {
+    if app.state::<AppState>().save_pending.swap(true, Ordering::SeqCst) { return; }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let state = app.state::<AppState>();
+        state.save_pending.store(false, Ordering::SeqCst);
+        save_library(&state).await;
+    });
+}

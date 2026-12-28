@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "sidecars": "node scripts/fetch-sidecars.mjs",
     "dev": "tauri dev",
     "build": "tauri build",
     "test": "vitest run"

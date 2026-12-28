@@ -9,12 +9,45 @@ npm.cmd install
 npm.cmd run dev
 ```
 
+`npm run dev` and `npm run build` first fetch the pinned 7-Zip sidecar (checksum verified). Before running
+`cargo test --workspace` or `cargo build` on a fresh clone, fetch it once with `npm run sidecars`
+(on Linux and macOS, `npm test` runs the UI tests).
+
 Downloads are placed in `~/Downloads/<archive name or the name of biggest folder in the archive>/`.
 
 ## Current format behavior
 
 - ZIP and ZIP64: indexes the central directory without fetching file data. Stored and Deflate entries extract natively and are CRC checked.
-- RAR5: indexes CRC-checked header blocks with range reads. Stored files extract natively; non-solid compressed entries use `unrar` when it is available on `PATH`, still from a small, constructed archive fragment rather than the full remote archive.
-- RAR4/older, split archives, encrypted entries, and unsupported ZIP compression methods are rejected with a clear per-file error rather than silently downloading the entire archive.
+- RAR5: indexes CRC-checked header blocks with range reads. Stored files extract natively; non-solid compressed entries are decompressed by the bundled 7-Zip from a small, constructed archive fragment.
+- 7z: fetches only the headers to list, and only the compressed block holding a file to extract it. In a solid archive that block can be large; the size is shown before you download.
+- RAR4/older, split archives, encrypted entries, compressed entries in solid RAR, and unsupported ZIP compression methods are rejected with a clear error rather than silently downloading the entire archive.
 
-The Library is intentionally session-based at present; its queue and history reset when the app closes.
+The library and queue are saved between launches (switch this off in settings). Links are saved; custom request
+headers and proxy credentials are not, so queued files from such links must be imported again after a restart.
+An archive opened before is not re-indexed while its size, ETag and Last-Modified are unchanged.
+
+## Command line
+
+```sh
+arkhive-cli verify  <url>
+arkhive-cli list    <url> [--json]
+arkhive-cli index   <url> [--json] -o index.json
+arkhive-cli extract <url> --file <entry> [-o dir]
+```
+
+From source: `cargo run -p arkhive-cli -- list <url>`. Run `arkhive-cli --help` for all options.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | usage error |
+| 2 | the server has no usable Range support |
+| 3 | indexing failed |
+| 4 | extraction failed |
+| 5 | network error |
+
+## Layout
+
+`crates/arkhive-core` holds all archive logic (no Tauri), `crates/arkhive-cli` the command line, and `src-tauri`
+the desktop shell. Real-host tests: `cargo test -p arkhive-core --test real_links -- --ignored`.
+Third-party licenses are listed in [NOTICES.md](NOTICES.md).

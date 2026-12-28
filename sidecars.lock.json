@@ -1,0 +1,27 @@
+{
+  "7zz": {
+    "version": "26.06",
+    "targets": {
+      "x86_64-unknown-linux-gnu": {
+        "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz",
+        "sha256": "2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e",
+        "files": { "7zzs": "arkhive-7zz-x86_64-unknown-linux-gnu" }
+      },
+      "x86_64-apple-darwin": {
+        "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac-x64.tar.xz",
+        "sha256": "3af68b124052da7fc2a246c96b0bea6a68bfee389baa788f4cead1a133445586",
+        "files": { "7zz": "arkhive-7zz-x86_64-apple-darwin" }
+      },
+      "aarch64-apple-darwin": {
+        "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac.tar.xz",
+        "sha256": "b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd",
+        "files": { "7zz": "arkhive-7zz-aarch64-apple-darwin" }
+      },
+      "x86_64-pc-windows-msvc": {
+        "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi",
+        "sha256": "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f",
+        "files": { "7z.exe": "arkhive-7zz-x86_64-pc-windows-msvc.exe", "7z.dll": "7z.dll" }
+      }
+    }
+  }
+}

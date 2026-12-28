@@ -28,3 +28,6 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 !.vscode/settings.json
+
+# Downloaded by scripts/fetch-sidecars.mjs
+/src-tauri/binaries/

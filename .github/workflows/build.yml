@@ -28,6 +28,7 @@ jobs:
           # Linux x64
           - name: Linux-x64
             platform: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
             rust_targets: ""
             test_args: ""
             build_args: "--bundles deb,appimage --no-sign"
@@ -35,6 +36,7 @@ jobs:
           # Windows x64
           - name: Windows-x64
             platform: windows-latest
+            triple: x86_64-pc-windows-msvc
             rust_targets: ""
             test_args: ""
             build_args: "--bundles nsis --no-sign"
@@ -42,6 +44,7 @@ jobs:
           # macOS Apple Silicon
           - name: macOS-arm64
             platform: macos-latest
+            triple: aarch64-apple-darwin
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
             test_args: "--target aarch64-apple-darwin"
             build_args: "--target aarch64-apple-darwin --bundles app,dmg --no-sign"
@@ -49,6 +52,7 @@ jobs:
           # macOS Intel
           - name: macOS-x64
             platform: macos-latest
+            triple: x86_64-apple-darwin
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
             test_args: "--target x86_64-apple-darwin"
             build_args: "--target x86_64-apple-darwin --bundles app,dmg --no-sign"
@@ -89,7 +93,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "./src-tauri -> target"
+          workspaces: "."
 
       - name: Install frontend dependencies
         run: npm ci
@@ -97,20 +101,54 @@ jobs:
       - name: Test frontend
         run: npm test
 
+      # Tauri refuses to compile without the sidecar, and the 7z/RAR tests run it.
+      - name: Cache sidecar
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/binaries
+          key: sidecar-${{ matrix.triple }}-${{ hashFiles('sidecars.lock.json', 'scripts/fetch-sidecars.mjs') }}
+
+      - name: Fetch sidecar
+        run: node scripts/fetch-sidecars.mjs --target ${{ matrix.triple }}
+
+      - name: Verify sidecar against the lock file
+        run: node scripts/fetch-sidecars.mjs --target ${{ matrix.triple }} --check
+
       # Tauri needs the frontend in dist/ to compile the Rust tests.
       - name: Build frontend
         run: npx vite build
 
       - name: Test backend
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml ${{ matrix.test_args }}
+        run: cargo test --workspace --locked ${{ matrix.test_args }}
 
       - name: Build ArkHive
         run: npm run build -- ${{ matrix.build_args }}
+
+      # The CLI ships with its own copy of the sidecar, which it looks for next to itself.
+      - name: Build CLI
+        shell: bash
+        run: |
+          cargo build --locked --release -p arkhive-cli --target ${{ matrix.triple }}
+          mkdir -p cli-dist
+          suffix=""
+          if [ "$RUNNER_OS" = "Windows" ]; then suffix=".exe"; cp src-tauri/binaries/7z.dll cli-dist/; fi
+          cp "target/${{ matrix.triple }}/release/arkhive-cli$suffix" cli-dist/
+          cp "src-tauri/binaries/arkhive-7zz-${{ matrix.triple }}$suffix" "cli-dist/arkhive-7zz$suffix"
+          cp NOTICES.md LICENSE licenses/7-Zip-License.txt cli-dist/
+          tar -czf arkhive-cli-${{ matrix.name }}.tar.gz -C cli-dist .
+
+      - name: Upload CLI
+        uses: actions/upload-artifact@v7
+        with:
+          name: ArkHive-CLI-${{ matrix.name }}
+          path: arkhive-cli-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
           name: ArkHive-${{ matrix.name }}
-          path: src-tauri/target/**/release/bundle/
+          path: target/**/release/bundle/
           if-no-files-found: error
           retention-days: 14
