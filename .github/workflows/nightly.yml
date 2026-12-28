@@ -1,0 +1,49 @@
+name: Nightly real-link tests
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  real-links:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, triple: x86_64-unknown-linux-gnu }
+          - { os: windows-latest, triple: x86_64-pc-windows-msvc }
+          - { os: macos-latest, triple: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - run: node scripts/fetch-sidecars.mjs --target ${{ matrix.triple }}
+
+      # Only the core crate, so the job needs neither WebKit nor a frontend build.
+      - name: Run real-link tests, retry once
+        shell: bash
+        run: |
+          set -o pipefail
+          run() { cargo test -p arkhive-core --locked --test real_links -- --ignored 2>&1 | tee real-links.log; }
+          run && exit 0
+          echo "::warning::retrying real-link tests after a failure"
+          sleep 30
+          run && exit 0
+          failed=$(grep -E '^test .* FAILED' real-links.log | awk '{print $2}' | tr '\n' ' ')
+          echo "::warning::real-link tests still failing (a host may have rotted): $failed"
+          exit 1
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: nightly-log-${{ matrix.os }}
+          path: real-links.log
+          if-no-files-found: ignore

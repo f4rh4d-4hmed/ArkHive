@@ -1,0 +1,17 @@
+[package]
+name = "arkhive-cli"
+version = "0.1.0"
+description = "Command-line access to ArkHive's remote archive engine"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "arkhive-cli"
+path = "src/main.rs"
+
+[dependencies]
+arkhive-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+

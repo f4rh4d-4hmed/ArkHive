@@ -1,0 +1,24 @@
+[package]
+name = "arkhive-core"
+version = "0.1.0"
+description = "Range-first archive indexing and extraction (no UI dependencies)"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2", "charset", "socks"] }
+flate2 = "1"
+crc32fast = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+dirs-next = "2"
+thiserror = "2"
+shell-words = "1.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
