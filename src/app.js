@@ -12,6 +12,7 @@ const state = {
   selections: new Map(),
   filters: new Map(),
   collapsed: new Map(),
+  libraryCollapsed: new Set(),
   importDrafts: new Map(),
   settingsOpen: false,
   settingsDraft: null
@@ -80,6 +81,18 @@ function descendantPaths(node) {
     ...node.files.map(file => file.path),
     ...[...node.folders.values()].flatMap(descendantPaths)
   ];
+}
+
+const NO_PROXY_HTML = '<div class="no-proxy">Direct connection. Add HTTP(S) or SOCKS5 proxies to route queued files round-robin.</div>';
+const libKey = (group, path) => JSON.stringify([group, path]);
+
+function folderNodeAtPath(root, path = '') {
+  let node = root;
+  for (const part of String(path).split('/').filter(Boolean)) {
+    node = node?.folders.get(part);
+    if (!node) return null;
+  }
+  return node;
 }
 
 function sharedFetchSize(files, selected) {
@@ -245,20 +258,30 @@ function archiveView(tab) {
     </header>
     ${info.warning ? `<aside class="archive-warning">${icon('warning')}<span>${esc(info.warning)}</span></aside>` : ''}
     ${archiveProgressHtml(tab)}
-    <div class="explorer-toolbar"><div class="search-box">${icon('search')}<input data-filter="${esc(tab.id)}" value="${esc(filter)}" placeholder="Filter ${files.length.toLocaleString()} files"/></div><div class="selection-summary"><button data-action="select-all" data-archive-tab="${esc(tab.id)}" ${tab.indexing ? 'disabled' : ''}>Select all</button><span>${selected.size ? selectionSummary(files, selected) : `${bytes(total)} unpacked`}</span></div></div>
+    <div class="explorer-toolbar"><div class="search-box">${icon('search')}<input data-filter="${esc(tab.id)}" value="${esc(filter)}" placeholder="Filter ${files.length.toLocaleString()} files"/></div><div class="selection-summary"><button data-action="select-all" data-archive-tab="${esc(tab.id)}" ${tab.indexing ? 'disabled' : ''}>Select all</button><span data-selection-summary="${esc(tab.id)}">${selected.size ? selectionSummary(files, selected) : `${bytes(total)} unpacked`}</span></div></div>
     <div class="explorer-shell"><div class="explorer-label"><span>ARCHIVE CONTENTS</span><span>SIZE</span></div><ul class="file-tree" data-file-tree="${esc(tab.id)}">${archiveTreeHtml(tab)}</ul></div>
     <footer class="archive-footer"><span class="internet-usage" data-index-usage="${esc(tab.id)}">${archiveFooterUsageHtml(tab)}</span><span data-footer-status="${esc(tab.id)}">${footerStatus}</span></footer>
   </section>`;
 }
 
-function libraryTree(node = { folders: new Map(), records: [] }, path = '') {
+function libraryStatus(record) {
+  return record.status === 'complete' ? 'done' : record.status === 'failed' ? 'failed' : record.status === 'downloading' ? 'active' : 'queued';
+}
+function libraryMetaHtml(record) {
+  const percent = record.size ? Math.min(100, Math.round(record.downloaded / record.size * 100)) : 0;
+  const label = record.status === 'downloading' ? `${bytes(record.downloaded)} / ${bytes(record.size)}` : record.status === 'complete' ? bytes(record.size) : record.status === 'failed' ? esc(record.error || 'Failed') : 'Queued';
+  return `<span>${label}</span>${record.status === 'downloading' ? `<div class="mini-progress"><i style="width:${percent}%"></i></div>` : ''}`;
+}
+function libraryTree(node = { folders: new Map(), records: [] }, group = '', path = '') {
   if (node === undefined) return '';
   const output = [];
-  [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([name, child]) => output.push(`<li class="library-branch"><details open><summary>${icon('chevron')}${icon('folder')}<span>${esc(name)}</span></summary><ul>${libraryTree(child)}</ul></details></li>`));
+  [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([name, child]) => {
+    const relative = path ? `${path}/${name}` : name;
+    const key = libKey(group, relative);
+    output.push(`<li class="library-branch"><details data-lib-details="${esc(key)}"${state.libraryCollapsed.has(key) ? '' : ' open'}><summary>${icon('chevron')}${icon('folder')}<span>${esc(name)}</span></summary><ul>${libraryTree(child, group, relative)}</ul></details></li>`);
+  });
   node.records.forEach(record => {
-    const percent = record.size ? Math.min(100, Math.round(record.downloaded / record.size * 100)) : 0;
-    const status = record.status === 'complete' ? 'done' : record.status === 'failed' ? 'failed' : record.status === 'downloading' ? 'active' : 'queued';
-    output.push(`<li class="library-file"><div class="library-file-line">${icon('file')}<span title="${esc(record.path)}">${esc(record.path.split('/').pop())}</span><i class="status-dot ${status}"></i></div><div class="download-meta"><span>${record.status === 'downloading' ? `${bytes(record.downloaded)} / ${bytes(record.size)}` : record.status === 'complete' ? bytes(record.size) : record.status === 'failed' ? esc(record.error || 'Failed') : 'Queued'}</span>${record.status === 'downloading' ? `<div class="mini-progress"><i style="width:${percent}%"></i></div>` : ''}</div></li>`);
+    output.push(`<li class="library-file" data-record="${esc(record.id)}"><div class="library-file-line">${icon('file')}<span title="${esc(record.path)}">${esc(record.path.split('/').pop())}</span><i class="status-dot ${libraryStatus(record)}"></i></div><div class="download-meta">${libraryMetaHtml(record)}</div></li>`);
   });
   return output.join('');
 }
@@ -271,22 +294,44 @@ function makeLibraryNode(records) {
   });
   return root;
 }
-function libraryView() {
+function libraryStats() {
+  return {
+    active: state.downloads.filter(record => record.status === 'downloading').length,
+    queued: state.downloads.filter(record => record.status === 'queued').length,
+    complete: state.downloads.filter(record => record.status === 'complete').length,
+    transferred: state.downloads.reduce((sum, item) => sum + Number(item.downloaded || 0), 0)
+  };
+}
+function libraryHeadline(stats = libraryStats()) {
+  if (!state.downloads.length) return 'Selected archive files land here in a sequential queue.';
+  return `${stats.active ? `${stats.active} downloading` : stats.queued ? `${stats.queued} in queue` : 'All clear'} · ${stats.complete} completed`;
+}
+function libraryTreeHtml() {
   const grouped = new Map();
   state.downloads.forEach(record => { if (!grouped.has(record.archiveName)) grouped.set(record.archiveName, []); grouped.get(record.archiveName).push(record); });
-  const active = state.downloads.filter(record => record.status === 'downloading').length;
-  const queued = state.downloads.filter(record => record.status === 'queued').length;
-  return `<section class="library-view view-enter"><header class="library-head"><div><div class="eyebrow"><span></span> Download workspace</div><h1>Your <em>Library</em></h1><p>${state.downloads.length ? `${active ? `${active} downloading` : queued ? `${queued} in queue` : 'All clear'} · ${state.downloads.filter(item => item.status === 'complete').length} completed` : 'Selected archive files land here in a sequential queue.'}</p></div><button class="secondary-button" data-action="new-tab">${icon('plus')} New archive</button></header>
-    <section class="queue-overview"><div><span>QUEUE</span><strong>${active + queued}</strong><small>active & waiting</small></div><div><span>COMPLETE</span><strong>${state.downloads.filter(item => item.status === 'complete').length}</strong><small>files ready</small></div><div><span>TRANSFERRED</span><strong>${bytes(state.downloads.reduce((sum, item) => sum + Number(item.downloaded || 0), 0))}</strong><small>${state.settings.persistLibrary === false ? 'this session' : 'in your library'}</small></div><div class="queue-mode">${icon('download')}<p><b>Sequential mode</b><br>One file at a time</p></div></section>
-    <section class="library-tree-shell"><div class="library-tree-title"><span>EXPLORER</span><span>${state.downloads.length} items</span></div>${grouped.size ? `<ul class="library-tree">${[...grouped.entries()].map(([name, records]) => `<li class="archive-root"><details open><summary>${icon('chevron')}${icon('archive')}<b>${esc(name)}</b>${records[0].format ? `<span class="format-chip">${esc(records[0].format)}</span>` : ''}<small>${records.length}</small></summary><ul>${libraryTree(makeLibraryNode(records))}</ul></details></li>`).join('')}</ul>` : `<div class="library-empty"><div>${icon('library')}</div><h2>The library is quiet.</h2><p>Browse an archive and select exactly what you need.</p><button class="download-button" data-action="new-tab">${icon('plus')} Open archive</button></div>`}</section>
+  if (!grouped.size) return `<div class="library-empty"><div>${icon('library')}</div><h2>The library is quiet.</h2><p>Browse an archive and select exactly what you need.</p><button class="download-button" data-action="new-tab">${icon('plus')} Open archive</button></div>`;
+  return `<ul class="library-tree">${[...grouped.entries()].map(([name, records]) => {
+    const key = libKey(name, '');
+    return `<li class="archive-root"><details data-lib-details="${esc(key)}"${state.libraryCollapsed.has(key) ? '' : ' open'}><summary>${icon('chevron')}${icon('archive')}<b>${esc(name)}</b>${records[0].format ? `<span class="format-chip">${esc(records[0].format)}</span>` : ''}<small>${records.length}</small></summary><ul>${libraryTree(makeLibraryNode(records), name)}</ul></details></li>`;
+  }).join('')}</ul>`;
+}
+function libraryView() {
+  const stats = libraryStats();
+  return `<section class="library-view view-enter"><header class="library-head"><div><div class="eyebrow"><span></span> Download workspace</div><h1>Your <em>Library</em></h1><p data-lib-headline>${esc(libraryHeadline(stats))}</p></div><button class="secondary-button" data-action="new-tab">${icon('plus')} New archive</button></header>
+    <section class="queue-overview"><div><span>QUEUE</span><strong data-lib-stat="queue">${stats.active + stats.queued}</strong><small>active & waiting</small></div><div><span>COMPLETE</span><strong data-lib-stat="complete">${stats.complete}</strong><small>files ready</small></div><div><span>TRANSFERRED</span><strong data-lib-stat="transferred">${bytes(stats.transferred)}</strong><small>${state.settings.persistLibrary === false ? 'this session' : 'in your library'}</small></div><div class="queue-mode">${icon('download')}<p><b>Sequential mode</b><br>One file at a time</p></div></section>
+    <section class="library-tree-shell" data-library-shell><div class="library-tree-title"><span>EXPLORER</span><span>${state.downloads.length} items</span></div>${libraryTreeHtml()}</section>
   </section>`;
+}
+
+function proxyRowHtml(proxy) {
+  return `<div class="proxy-row" data-proxy-row="${esc(proxy.id)}"><input type="checkbox" data-proxy-enabled="${esc(proxy.id)}" ${proxy.enabled ? 'checked' : ''}/><input class="proxy-url" data-proxy-url="${esc(proxy.id)}" value="${esc(proxy.url)}" placeholder="http://proxy:8080"/><button type="button" class="remove-proxy" data-remove-proxy="${esc(proxy.id)}">${icon('close')}</button></div>`;
 }
 
 function settingsPanel() {
   if (!state.settingsOpen) return '';
   const draft = state.settingsDraft || state.settings;
   const proxies = draft.proxies || [];
-  return `<div class="modal-backdrop" data-settings-backdrop><section class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title"><header><div><span class="eyebrow"><span></span> ArkHive preferences</span><h2 id="settings-title">Transfer controls</h2></div><button class="icon-button" type="button" data-action="close-settings">${icon('close')}</button></header><form id="settings-form"><section><label class="settings-label">Appearance</label><div class="theme-switch"><button type="button" data-theme="light" class="${draft.theme === 'light' ? 'selected' : ''}">${icon('sun')} Light</button><button type="button" data-theme="dark" class="${draft.theme === 'dark' ? 'selected' : ''}">${icon('moon')} Dark</button></div></section><section class="settings-grid"><label>Range chunk size <div class="number-input"><input name="chunkMib" type="number" min="1" max="64" value="${draft.chunkMib}"/><span>MiB</span></div><small>Each file range is requested in these parts.</small></label><label>Speed ceiling <div class="number-input"><input name="speedLimitMbps" type="number" min="0" max="10000" value="${draft.speedLimitMbps}"/><span>MB/s</span></div><small>Use 0 to leave throughput unlimited.</small></label></section><section class="proxy-section"><div class="proxy-head"><div><label class="settings-label">Smart proxy routing</label><p>Active proxies rotate per queued file.</p></div><button class="secondary-button compact" type="button" data-action="add-proxy">${icon('plus')} Add proxy</button></div><div class="proxy-list">${proxies.length ? proxies.map(proxy => `<div class="proxy-row"><input type="checkbox" data-proxy-enabled="${esc(proxy.id)}" ${proxy.enabled ? 'checked' : ''}/><input class="proxy-url" data-proxy-url="${esc(proxy.id)}" value="${esc(proxy.url)}" placeholder="http://proxy:8080"/><button type="button" class="remove-proxy" data-remove-proxy="${esc(proxy.id)}">${icon('close')}</button></div>`).join('') : '<div class="no-proxy">Direct connection. Add HTTP(S) or SOCKS5 proxies to route queued files round-robin.</div>'}</div></section><section class="library-settings"><label class="settings-label">Library data</label><label class="persist-toggle"><input type="checkbox" name="persistLibrary" ${draft.persistLibrary === false ? '' : 'checked'}/> Keep my library after closing ArkHive</label><p>Saves download history, the queue and archive indexes, including their links. Custom headers are never saved. Turning this off deletes the saved copy.</p><button type="button" class="secondary-button compact" data-action="clear-library">Clear library data</button></section><footer><button type="button" class="secondary-button" data-action="close-settings">Cancel</button><button type="submit" class="download-button">Save settings</button></footer></form></section></div>`;
+  return `<div class="modal-backdrop" data-settings-backdrop><section class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title"><header><div><span class="eyebrow"><span></span> ArkHive preferences</span><h2 id="settings-title">Transfer controls</h2></div><button class="icon-button" type="button" data-action="close-settings">${icon('close')}</button></header><form id="settings-form"><section><label class="settings-label">Appearance</label><div class="theme-switch"><button type="button" data-theme="light" class="${draft.theme === 'light' ? 'selected' : ''}">${icon('sun')} Light</button><button type="button" data-theme="dark" class="${draft.theme === 'dark' ? 'selected' : ''}">${icon('moon')} Dark</button></div></section><section class="settings-grid"><label>Range chunk size <div class="number-input"><input name="chunkMib" type="number" min="1" max="64" value="${draft.chunkMib}"/><span>MiB</span></div><small>Each file range is requested in these parts.</small></label><label>Speed ceiling <div class="number-input"><input name="speedLimitMbps" type="number" min="0" max="10000" value="${draft.speedLimitMbps}"/><span>MB/s</span></div><small>Use 0 to leave throughput unlimited.</small></label></section><section class="proxy-section"><div class="proxy-head"><div><label class="settings-label">Smart proxy routing</label><p>Active proxies rotate per queued file.</p></div><button class="secondary-button compact" type="button" data-action="add-proxy">${icon('plus')} Add proxy</button></div><div class="proxy-list">${proxies.length ? proxies.map(proxy => proxyRowHtml(proxy)).join('') : NO_PROXY_HTML}</div></section><section class="library-settings"><label class="settings-label">Library data</label><label class="persist-toggle"><input type="checkbox" name="persistLibrary" ${draft.persistLibrary === false ? '' : 'checked'}/> Keep my library after closing ArkHive</label><p>Saves download history, the queue and archive indexes, including their links. Custom headers are never saved. Turning this off deletes the saved copy.</p><button type="button" class="secondary-button compact" data-action="clear-library">Clear library data</button></section><footer><button type="button" class="secondary-button" data-action="close-settings">Cancel</button><button type="submit" class="download-button">Save settings</button></footer></form></section></div>`;
 }
 
 function render() {
@@ -315,9 +360,35 @@ function toast(message, tone = 'normal') {
   setTimeout(() => { element.classList.remove('show'); setTimeout(() => element.remove(), 250); }, 4200);
 }
 
+function patchLibraryStats() {
+  const stats = libraryStats();
+  const headline = document.querySelector('[data-lib-headline]');
+  if (headline) headline.textContent = libraryHeadline(stats);
+  const queue = document.querySelector('[data-lib-stat="queue"]');
+  if (queue) queue.textContent = stats.active + stats.queued;
+  const complete = document.querySelector('[data-lib-stat="complete"]');
+  if (complete) complete.textContent = stats.complete;
+  const transferred = document.querySelector('[data-lib-stat="transferred"]');
+  if (transferred) transferred.textContent = bytes(stats.transferred);
+}
+function patchLibraryRecord(record) {
+  const row = document.querySelector(`[data-record="${CSS.escape(record.id)}"]`);
+  if (!row) return false;
+  const dot = row.querySelector('.status-dot');
+  if (dot) dot.className = `status-dot ${libraryStatus(record)}`;
+  const meta = row.querySelector('.download-meta');
+  if (meta) meta.innerHTML = libraryMetaHtml(record);
+  patchLibraryStats();
+  return true;
+}
+function patchLibraryView() {
+  patchLibraryStats();
+  const shell = document.querySelector('[data-library-shell]');
+  if (shell) shell.innerHTML = libraryTreeHtml();
+}
 async function refreshLibrary() {
   state.downloads = await invoke('get_library');
-  if (activeTab()?.type === 'library') render();
+  patchLibraryView();
 }
 function newTab() { const tab = { id: id(), type: 'new', title: 'New tab' }; state.tabs.push(tab); state.activeId = tab.id; render(); }
 function closeTab(tabId) {
@@ -382,15 +453,7 @@ function patchArchiveProgressDom(tab, flushTree = false) {
     const tree = document.querySelector(`[data-file-tree="${CSS.escape(tab.id)}"]`);
     if (!tree) return;
     tree.innerHTML = archiveTreeHtml(tab);
-    tree.querySelectorAll('[data-partial="true"]').forEach(box => box.indeterminate = true);
-    const summarySpan = document.querySelector('.selection-summary > span');
-    if (summarySpan) {
-      const selected = state.selections.get(tab.id) || new Set();
-      if (!selected.size) {
-        const total = tab.archive.entries.filter(entry => entry.kind === 'file').reduce((sum, entry) => sum + Number(entry.size), 0);
-        summarySpan.textContent = `${bytes(total)} unpacked`;
-      }
-    }
+    syncArchiveSelectionDom(tab.id);
   };
 
   if (flushTree) {
@@ -398,6 +461,61 @@ function patchArchiveProgressDom(tab, flushTree = false) {
     updateTree();
   } else if (!treePatchTimers.has(tab.id)) {
     treePatchTimers.set(tab.id, setTimeout(updateTree, 150));
+  }
+}
+
+// Recomputes checked/indeterminate straight from state and walks the tree once,
+// so selection changes update checkboxes, the download button and the summary
+// without rebuilding the DOM (which would drop focus, scroll and collapse state).
+function syncSelectionChecks(node, path, selected, folderBoxes, fileBoxes) {
+  let picked = 0, total = 0;
+  for (const file of node.files) {
+    total += 1;
+    const isPicked = selected.has(file.path);
+    if (isPicked) picked += 1;
+    const box = fileBoxes.get(file.path);
+    if (box) box.checked = isPicked;
+  }
+  for (const [name, child] of node.folders) {
+    const childPath = path ? `${path}/${name}` : name;
+    const counted = syncSelectionChecks(child, childPath, selected, folderBoxes, fileBoxes);
+    picked += counted.picked;
+    total += counted.total;
+    const box = folderBoxes.get(childPath);
+    if (box) {
+      const checked = counted.total > 0 && counted.picked === counted.total;
+      const partial = !checked && counted.picked > 0;
+      box.checked = checked;
+      box.indeterminate = partial;
+      if (partial) box.setAttribute('data-partial', 'true'); else box.removeAttribute('data-partial');
+    }
+  }
+  return { picked, total };
+}
+
+function syncArchiveSelectionDom(tabId) {
+  const tab = archiveTab(tabId);
+  if (!tab?.archive) return;
+  const selected = state.selections.get(tabId) || new Set();
+  const tree = document.querySelector(`[data-file-tree="${CSS.escape(tabId)}"]`);
+  if (tree) {
+    const folderBoxes = new Map();
+    tree.querySelectorAll('[data-folder-select]').forEach(box => folderBoxes.set(box.dataset.folderSelect, box));
+    const fileBoxes = new Map();
+    tree.querySelectorAll('[data-file-select]').forEach(box => fileBoxes.set(box.dataset.fileSelect, box));
+    syncSelectionChecks(folderTree(tab.archive.entries), '', selected, folderBoxes, fileBoxes);
+  }
+  const button = document.querySelector(`[data-action="queue-selection"][data-archive-tab="${CSS.escape(tabId)}"]`);
+  if (button) {
+    const count = button.querySelector('b');
+    if (count) count.textContent = selected.size ? String(selected.size) : '';
+    button.disabled = tab.indexing || !selected.size;
+  }
+  const summary = document.querySelector(`[data-selection-summary="${CSS.escape(tabId)}"]`);
+  if (summary) {
+    const files = tab.archive.entries.filter(entry => entry.kind === 'file');
+    const total = files.reduce((sum, entry) => sum + Number(entry.size), 0);
+    summary.textContent = selected.size ? selectionSummary(files, selected) : `${bytes(total)} unpacked`;
   }
 }
 
@@ -525,7 +643,7 @@ async function queueSelection(tabId) {
   try { const items = await invoke('queue_downloads', { request: { archiveId: tab.archive.id, paths } }); await refreshLibrary(); toast(`${items.length} ${items.length === 1 ? 'file' : 'files'} added to the sequential queue.`, 'success'); } catch (error) { toast(String(error), 'error'); }
 }
 async function clearLibrary() {
-  try { state.downloads = await invoke('clear_library'); render(); toast('Library data cleared.', 'success'); } catch (error) { toast(String(error), 'error'); }
+  try { state.downloads = await invoke('clear_library'); patchLibraryView(); toast('Library data cleared.', 'success'); } catch (error) { toast(String(error), 'error'); }
 }
 async function saveSettings(form) {
   const base = state.settingsDraft || state.settings;
@@ -552,8 +670,8 @@ document.addEventListener('input', event => {
     const tabId = event.target.dataset.filter;
     state.filters.set(tabId, event.target.value);
     const tab = archiveTab(tabId);
-    const tree = $('#app .file-tree');
-    if (tab && tree) {
+    const tree = tab ? document.querySelector(`[data-file-tree="${CSS.escape(tabId)}"]`) : null;
+    if (tree) {
       tree.innerHTML = archiveTreeHtml(tab);
       tree.querySelectorAll('[data-partial="true"]').forEach(box => box.indeterminate = true);
     }
@@ -565,13 +683,21 @@ document.addEventListener('input', event => {
 });
 document.addEventListener('change', event => {
   if (event.target.matches('[name="persistLibrary"]') && state.settingsDraft) state.settingsDraft.persistLibrary = event.target.checked;
-  if (event.target.matches('[data-file-select]')) { const tab = activeTab(); const set = state.selections.get(tab.id) || new Set(); event.target.checked ? set.add(event.target.dataset.fileSelect) : set.delete(event.target.dataset.fileSelect); state.selections.set(tab.id, set); render(); }
-  if (event.target.matches('[data-folder-select]')) { const tab = activeTab(); const node = folderTree(tab.archive.entries); let target = node; event.target.dataset.folderSelect.split('/').forEach(part => target = target?.folders.get(part)); const set = state.selections.get(tab.id) || new Set(); const paths = target ? descendantPaths(target) : []; paths.forEach(path => event.target.checked ? set.add(path) : set.delete(path)); state.selections.set(tab.id, set); render(); }
+  if (event.target.matches('[data-file-select]')) { const tab = activeTab(); if (!tab?.archive) return; const set = state.selections.get(tab.id) || new Set(); event.target.checked ? set.add(event.target.dataset.fileSelect) : set.delete(event.target.dataset.fileSelect); state.selections.set(tab.id, set); syncArchiveSelectionDom(tab.id); }
+  if (event.target.matches('[data-folder-select]')) { const tab = activeTab(); if (!tab?.archive) return; const node = folderNodeAtPath(folderTree(tab.archive.entries), event.target.dataset.folderSelect); const set = state.selections.get(tab.id) || new Set(); (node ? descendantPaths(node) : []).forEach(path => event.target.checked ? set.add(path) : set.delete(path)); state.selections.set(tab.id, set); syncArchiveSelectionDom(tab.id); }
   if (event.target.matches('[data-proxy-enabled]') && state.settingsDraft) {
     const proxy = state.settingsDraft.proxies.find(item => item.id === event.target.dataset.proxyEnabled);
     if (proxy) proxy.enabled = event.target.checked;
   }
 });
+// `toggle` does not bubble, so capture it at the document level. Library folders
+// remember their expansion here instead of in the DOM, which re-renders used to wipe.
+document.addEventListener('toggle', event => {
+  const details = event.target;
+  if (!(details instanceof HTMLDetailsElement) || !details.dataset.libDetails) return;
+  const key = details.dataset.libDetails;
+  if (details.open) state.libraryCollapsed.delete(key); else state.libraryCollapsed.add(key);
+}, true);
 document.addEventListener('click', event => {
   if (!(event.target instanceof Element)) return;
   if (event.target.matches('[data-settings-backdrop]')) { closeSettings(); return; }
@@ -605,8 +731,16 @@ document.addEventListener('click', event => {
     return;
   }
   if (target.dataset.removeProxy && state.settingsDraft) {
-    state.settingsDraft.proxies = state.settingsDraft.proxies.filter(item => item.id !== target.dataset.removeProxy);
-    renderSettingsOverlay();
+    const removedId = target.dataset.removeProxy;
+    state.settingsDraft.proxies = state.settingsDraft.proxies.filter(item => item.id !== removedId);
+    const row = document.querySelector(`[data-proxy-row="${CSS.escape(removedId)}"]`);
+    if (row) {
+      row.remove();
+      const list = document.querySelector('[data-settings-backdrop] .proxy-list');
+      if (list && !state.settingsDraft.proxies.length) list.innerHTML = NO_PROXY_HTML;
+    } else {
+      renderSettingsOverlay();
+    }
     return;
   }
   switch (target.dataset.action) {
@@ -619,13 +753,21 @@ document.addEventListener('click', event => {
     case 'close-settings': closeSettings(); break;
     case 'clear-library': clearLibrary(); break;
     case 'local-import': importLocal(); break;
-    case 'select-all': { const tab = archiveTab(target.dataset.archiveTab); state.selections.set(tab.id, new Set(tab.archive.entries.filter(entry => entry.kind === 'file').map(entry => entry.path))); render(); break; }
-    case 'clear-selection': state.selections.set(target.dataset.archiveTab, new Set()); render(); break;
+    case 'select-all': { const tab = archiveTab(target.dataset.archiveTab); if (!tab?.archive) break; state.selections.set(tab.id, new Set(tab.archive.entries.filter(entry => entry.kind === 'file').map(entry => entry.path))); syncArchiveSelectionDom(tab.id); break; }
+    case 'clear-selection': state.selections.set(target.dataset.archiveTab, new Set()); syncArchiveSelectionDom(target.dataset.archiveTab); break;
     case 'queue-selection': queueSelection(target.dataset.archiveTab); break;
     case 'add-proxy':
       if (state.settingsDraft) {
-        state.settingsDraft.proxies.push({ id: id(), url: '', enabled: true });
-        renderSettingsOverlay();
+        const proxy = { id: id(), url: '', enabled: true };
+        state.settingsDraft.proxies.push(proxy);
+        const list = document.querySelector('[data-settings-backdrop] .proxy-list');
+        if (list) {
+          list.querySelector('.no-proxy')?.remove();
+          list.insertAdjacentHTML('beforeend', proxyRowHtml(proxy));
+          list.querySelector(`[data-proxy-row="${CSS.escape(proxy.id)}"] .proxy-url`)?.focus();
+        } else {
+          renderSettingsOverlay();
+        }
       }
       break;
   }
@@ -634,7 +776,14 @@ document.addEventListener('click', event => {
 async function boot() {
   try { state.settings = await invoke('get_settings'); } catch { /* browser preview fallback */ }
   try { await refreshLibrary(); } catch { /* browser preview fallback */ }
-  try { await listen('download-progress', event => { const item = event.payload; const index = state.downloads.findIndex(record => record.id === item.id); if (index >= 0) state.downloads[index] = item; else state.downloads.push(item); if (activeTab()?.type === 'library') render(); }); } catch { /* browser preview fallback */ }
+  try { await listen('download-progress', event => {
+    const item = event.payload;
+    const index = state.downloads.findIndex(record => record.id === item.id);
+    if (index >= 0) state.downloads[index] = item; else state.downloads.push(item);
+    // Progress fires per fetched chunk, so only patch the affected row and the
+    // counters — a full render here reset folders and replayed animations.
+    if (!patchLibraryRecord(item)) patchLibraryView();
+  }); } catch { /* browser preview fallback */ }
   try { await listen('index-progress', event => handleIndexProgress(event.payload)); } catch { /* browser preview fallback */ }
   render();
 }
