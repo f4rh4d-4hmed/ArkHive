@@ -12,7 +12,7 @@ const state = {
   selections: new Map(),
   filters: new Map(),
   collapsed: new Map(),
-  libraryCollapsed: new Set(),
+  libraryExpanded: new Set(),
   importDrafts: new Map(),
   settingsOpen: false,
   settingsDraft: null
@@ -50,6 +50,8 @@ function icon(name) {
     sun: '<circle cx="12" cy="12" r="3.4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
     moon: '<path d="M20.5 14.5A8.7 8.7 0 0 1 9.5 3.5 8.7 8.7 0 1 0 20.5 14.5Z"/>',
     warning: '<path d="M10.3 4.2 2.7 18a1.3 1.3 0 0 0 1.1 2h16.4a1.3 1.3 0 0 0 1.1-2L13.7 4.2a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 16.5v.1"/>',
+    trash: '<path d="M5 7h14"/><path d="M9.5 7V4.6h5V7"/><path d="M6.6 7l.7 12.4h9.4l.7-12.4"/><path d="M10 10.5v5.5M14 10.5v5.5"/>',
+    'new-tab': '<rect x="4" y="4" width="16" height="16" rx="3.5"/><path d="M12 8.3v7.4M8.3 12h7.4"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 10.5v5M12 7.8v.1"/>',
     spinner: '<path d="M20 12a8 8 0 1 1-2.3-5.7"/>'
   };
@@ -115,7 +117,7 @@ function tabBar() {
       <span>${esc(tab.title)}</span>${tab.type !== 'library' ? `<i class="tab-close" data-close-tab="${esc(tab.id)}">${icon('close')}</i>` : ''}
     </button>`).join('')}</div>
     <button class="tab-add" data-action="new-tab" title="Open new tab">${icon('plus')}</button>
-    <button class="header-menu" data-action="settings" title="ArkHive settings">${icon('dots')}</button>
+    <button class="header-menu" data-action="header-menu" title="ArkHive menu">${icon('dots')}</button>
   </nav>`;
 }
 
@@ -278,7 +280,7 @@ function libraryTree(node = { folders: new Map(), records: [] }, group = '', pat
   [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([name, child]) => {
     const relative = path ? `${path}/${name}` : name;
     const key = libKey(group, relative);
-    output.push(`<li class="library-branch"><details data-lib-details="${esc(key)}"${state.libraryCollapsed.has(key) ? '' : ' open'}><summary>${icon('chevron')}${icon('folder')}<span>${esc(name)}</span></summary><ul>${libraryTree(child, group, relative)}</ul></details></li>`);
+    output.push(`<li class="library-branch"><details data-lib-details="${esc(key)}"${state.libraryExpanded.has(key) ? ' open' : ''}><summary>${icon('chevron')}${icon('folder')}<span>${esc(name)}</span></summary><ul>${libraryTree(child, group, relative)}</ul></details></li>`);
   });
   node.records.forEach(record => {
     output.push(`<li class="library-file" data-record="${esc(record.id)}"><div class="library-file-line">${icon('file')}<span title="${esc(record.path)}">${esc(record.path.split('/').pop())}</span><i class="status-dot ${libraryStatus(record)}"></i></div><div class="download-meta">${libraryMetaHtml(record)}</div></li>`);
@@ -312,7 +314,7 @@ function libraryTreeHtml() {
   if (!grouped.size) return `<div class="library-empty"><div>${icon('library')}</div><h2>The library is quiet.</h2><p>Browse an archive and select exactly what you need.</p><button class="download-button" data-action="new-tab">${icon('plus')} Open archive</button></div>`;
   return `<ul class="library-tree">${[...grouped.entries()].map(([name, records]) => {
     const key = libKey(name, '');
-    return `<li class="archive-root"><details data-lib-details="${esc(key)}"${state.libraryCollapsed.has(key) ? '' : ' open'}><summary>${icon('chevron')}${icon('archive')}<b>${esc(name)}</b>${records[0].format ? `<span class="format-chip">${esc(records[0].format)}</span>` : ''}<small>${records.length}</small></summary><ul>${libraryTree(makeLibraryNode(records), name)}</ul></details></li>`;
+    return `<li class="archive-root"><details data-lib-details="${esc(key)}"${state.libraryExpanded.has(key) ? ' open' : ''}><summary>${icon('chevron')}${icon('archive')}<b>${esc(name)}</b>${records[0].format ? `<span class="format-chip">${esc(records[0].format)}</span>` : ''}<small>${records.length}</small></summary><ul>${libraryTree(makeLibraryNode(records), name)}</ul></details></li>`;
   }).join('')}</ul>`;
 }
 function libraryView() {
@@ -331,10 +333,11 @@ function settingsPanel() {
   if (!state.settingsOpen) return '';
   const draft = state.settingsDraft || state.settings;
   const proxies = draft.proxies || [];
-  return `<div class="modal-backdrop" data-settings-backdrop><section class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title"><header><div><span class="eyebrow"><span></span> ArkHive preferences</span><h2 id="settings-title">Transfer controls</h2></div><button class="icon-button" type="button" data-action="close-settings">${icon('close')}</button></header><form id="settings-form"><section><label class="settings-label">Appearance</label><div class="theme-switch"><button type="button" data-theme="light" class="${draft.theme === 'light' ? 'selected' : ''}">${icon('sun')} Light</button><button type="button" data-theme="dark" class="${draft.theme === 'dark' ? 'selected' : ''}">${icon('moon')} Dark</button></div></section><section class="settings-grid"><label>Range chunk size <div class="number-input"><input name="chunkMib" type="number" min="1" max="64" value="${draft.chunkMib}"/><span>MiB</span></div><small>Each file range is requested in these parts.</small></label><label>Speed ceiling <div class="number-input"><input name="speedLimitMbps" type="number" min="0" max="10000" value="${draft.speedLimitMbps}"/><span>MB/s</span></div><small>Use 0 to leave throughput unlimited.</small></label></section><section class="proxy-section"><div class="proxy-head"><div><label class="settings-label">Smart proxy routing</label><p>Active proxies rotate per queued file.</p></div><button class="secondary-button compact" type="button" data-action="add-proxy">${icon('plus')} Add proxy</button></div><div class="proxy-list">${proxies.length ? proxies.map(proxy => proxyRowHtml(proxy)).join('') : NO_PROXY_HTML}</div></section><section class="library-settings"><label class="settings-label">Library data</label><label class="persist-toggle"><input type="checkbox" name="persistLibrary" ${draft.persistLibrary === false ? '' : 'checked'}/> Keep my library after closing ArkHive</label><p>Saves download history, the queue and archive indexes, including their links. Custom headers are never saved. Turning this off deletes the saved copy.</p><button type="button" class="secondary-button compact" data-action="clear-library">Clear library data</button></section><footer><button type="button" class="secondary-button" data-action="close-settings">Cancel</button><button type="submit" class="download-button">Save settings</button></footer></form></section></div>`;
+  return `<div class="modal-backdrop" data-settings-backdrop><section class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title"><header><div><span class="eyebrow"><span></span> ArkHive preferences</span><h2 id="settings-title">Transfer controls</h2></div><button class="icon-button" type="button" data-action="close-settings">${icon('close')}</button></header><form id="settings-form"><section><label class="settings-label">Appearance</label><div class="theme-switch"><button type="button" data-theme="light" class="${draft.theme === 'light' ? 'selected' : ''}">${icon('sun')} Light</button><button type="button" data-theme="dark" class="${draft.theme === 'dark' ? 'selected' : ''}">${icon('moon')} Dark</button></div></section><section class="settings-grid"><label>Range chunk size <div class="number-input"><input name="chunkMib" type="number" min="1" max="64" value="${draft.chunkMib}"/><span>MiB</span></div><small>Each file range is requested in these parts.</small></label><label>Speed ceiling <div class="number-input"><input name="speedLimitMbps" type="number" min="0" max="10000" value="${draft.speedLimitMbps}"/><span>MB/s</span></div><small>Use 0 to leave throughput unlimited.</small></label></section><section class="proxy-section"><div class="proxy-head"><div><label class="settings-label">Smart proxy routing</label><p>Active proxies rotate per queued file.</p></div><button class="secondary-button compact" type="button" data-action="add-proxy">${icon('plus')} Add proxy</button></div><div class="proxy-list">${proxies.length ? proxies.map(proxy => proxyRowHtml(proxy)).join('') : NO_PROXY_HTML}</div></section><section class="location-section"><label class="settings-label">Downloads location</label><div class="location-row"><span class="location-path" title="${esc(draft.downloadRoot || 'Default downloads folder')}">${esc(draft.downloadRoot || 'Default downloads folder')}</span><button type="button" class="secondary-button compact" data-action="pick-download-folder">Change…</button></div><small>Every file is written inside this folder — temporary fragments included. It can point at any drive, including external storage.</small></section><section class="library-settings"><label class="settings-label">Library data</label><label class="persist-toggle"><input type="checkbox" name="persistLibrary" ${draft.persistLibrary === false ? '' : 'checked'}/> Keep my library after closing ArkHive</label><p>Saves download history, the queue and archive indexes, including their links. Custom headers are never saved. Turning this off deletes the saved copy.</p><button type="button" class="secondary-button compact" data-action="clear-library">Clear library data</button></section><footer><button type="button" class="secondary-button" data-action="close-settings">Cancel</button><button type="submit" class="download-button">Save settings</button></footer></form></section></div>`;
 }
 
 function render() {
+  closeContextMenu();
   document.documentElement.dataset.theme = (state.settingsOpen && state.settingsDraft ? state.settingsDraft.theme : state.settings.theme) || 'dark';
   const tab = activeTab();
   const content = tab?.type === 'library' ? libraryView() : tab?.type === 'archive' ? archiveView(tab) : importView(tab || state.tabs[1]);
@@ -358,6 +361,178 @@ function toast(message, tone = 'normal') {
   const element = document.createElement('div'); element.className = `toast ${tone}`; element.textContent = message;
   $('#toast-region').append(element); requestAnimationFrame(() => element.classList.add('show'));
   setTimeout(() => { element.classList.remove('show'); setTimeout(() => element.remove(), 250); }, 4200);
+}
+
+// --- Context menus ----------------------------------------------------------
+// The webview's own right-click menu (Back, Reload, Print…) is never wanted:
+// it is suppressed everywhere and ArkHive's menu replaces it where it helps.
+// The menu layer lives outside #app so full re-renders cannot cut it down.
+
+const contextMenu = { open: false, items: [] };
+let uiStateSaveTimer = null;
+
+function contextMenuHtml() {
+  return contextMenu.items.map((item, index) => item === 'sep'
+    ? '<hr class="menu-sep"/>'
+    : `<button type="button" class="menu-item${item.danger ? ' danger' : ''}" data-menu-item="${index}" role="menuitem">${icon(item.icon)}<span>${esc(item.label)}</span></button>`).join('');
+}
+
+function menuLayer() {
+  let layer = document.getElementById('context-menu-layer');
+  if (!layer) { layer = document.createElement('div'); layer.id = 'context-menu-layer'; document.body.append(layer); }
+  return layer;
+}
+
+function closeContextMenu() {
+  contextMenu.open = false;
+  contextMenu.items = [];
+  document.getElementById('context-menu-layer')?.replaceChildren();
+}
+
+function showContextMenu(x, y, items) {
+  if (!items.length) return;
+  contextMenu.open = true;
+  contextMenu.items = items;
+  const layer = menuLayer();
+  layer.innerHTML = `<div class="context-menu" role="menu" aria-label="ArkHive menu">${contextMenuHtml()}</div>`;
+  const menu = layer.firstElementChild;
+  const size = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(x, (window.innerWidth || 1200) - size.width - 8));
+  const top = Math.max(8, Math.min(y, (window.innerHeight || 800) - size.height - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+function archiveIdFor(group) {
+  return state.downloads.find(record => record.archiveName === group)?.archiveId || null;
+}
+
+function contextMenuItemsFor(target) {
+  // A downloaded file row in the Library.
+  const recordRow = target.closest('[data-record]');
+  if (recordRow) {
+    const recordId = recordRow.dataset.record;
+    return [
+      { icon: 'file', label: 'Open', run: () => openLibraryFile(recordId) },
+      { icon: 'folder', label: 'Show in folder', run: () => revealLibraryFile(recordId) },
+      'sep',
+      { icon: 'trash', label: 'Remove from list', danger: true, run: () => removeLibraryRecords([recordId]) }
+    ];
+  }
+  // A folder — or the archive root itself — in the Library tree.
+  const details = target.closest('details[data-lib-details]');
+  if (details) {
+    let group = '', path = '';
+    try { [group, path = ''] = JSON.parse(details.dataset.libDetails || '[""]'); } catch { return []; }
+    if (!group) return [];
+    const isRoot = !path;
+    return [
+      { icon: 'new-tab', label: 'Open in new tab', run: () => openArchiveInNewTab(archiveIdFor(group)) },
+      { icon: 'folder', label: 'Open folder', run: () => openLibraryFolder(group, path) },
+      'sep',
+      isRoot
+        ? { icon: 'trash', label: 'Remove from list', danger: true, run: () => removeArchiveGroup(group) }
+        : { icon: 'trash', label: 'Remove from list', danger: true, run: () => removeRecordsUnder(group, path) }
+    ];
+  }
+  // Quick actions inside an open archive's file tree.
+  const tab = activeTab();
+  if (tab?.type === 'archive' && tab.archive) {
+    const fileRow = target.closest('.tree-file');
+    const filePath = fileRow?.querySelector('[data-file-select]')?.dataset.fileSelect;
+    if (filePath) return [{ icon: 'download', label: 'Download this file', run: () => queuePaths(tab.id, [filePath]) }];
+    const folderRow = target.closest('.tree-folder');
+    const folderPath = folderRow?.querySelector(':scope > .folder-row')?.dataset.folder;
+    if (folderPath) {
+      const node = folderNodeAtPath(folderTree(tab.archive.entries), folderPath);
+      return [{ icon: 'download', label: 'Download folder', run: () => queuePaths(tab.id, node ? descendantPaths(node) : []) }];
+    }
+  }
+  return [];
+}
+
+async function openLibraryFile(recordId) {
+  try { await invoke('open_library_file', { request: { recordId } }); }
+  catch (error) { toast(String(error), 'error'); }
+}
+async function revealLibraryFile(recordId) {
+  try { await invoke('reveal_library_file', { request: { recordId } }); }
+  catch (error) { toast(String(error), 'error'); }
+}
+async function openLibraryFolder(group, path) {
+  try { await invoke('open_library_folder', { request: { group, path } }); }
+  catch (error) { toast(String(error), 'error'); }
+}
+async function openDownloadsFolder() {
+  try { await invoke('open_downloads_folder'); }
+  catch (error) { toast(String(error), 'error'); }
+}
+async function removeLibraryRecords(ids) {
+  if (!ids.length) return;
+  try {
+    state.downloads = await invoke('remove_library_records', { request: { ids } });
+    patchLibraryView();
+    toast(ids.length === 1 ? 'Removed from the library.' : `Removed ${ids.length} files from the library.`, 'success');
+  } catch (error) { toast(String(error), 'error'); }
+}
+function removeArchiveGroup(group) {
+  removeLibraryRecords(state.downloads.filter(record => record.archiveName === group).map(record => record.id));
+}
+function removeRecordsUnder(group, prefix) {
+  const ids = state.downloads
+    .filter(record => record.archiveName === group && record.path.startsWith(`${prefix}/`))
+    .map(record => record.id);
+  if (ids.length) removeLibraryRecords(ids); else toast('There is nothing under this folder to remove.', 'normal');
+}
+async function openArchiveInNewTab(archiveId) {
+  if (!archiveId) { toast('This archive was saved without its link, so it cannot be reopened.', 'error'); return; }
+  try {
+    const archive = await invoke('reopen_archive', { request: { archiveId } });
+    const tab = { id: id(), type: 'archive', title: archive.name, archive };
+    state.tabs.push(tab);
+    state.activeId = tab.id;
+    state.selections.set(tab.id, new Set());
+    state.filters.set(tab.id, '');
+    state.collapsed.set(tab.id, new Set());
+    state.importDrafts.delete(tab.id);
+    render();
+    toast(`${archive.name} opened in a new tab.`, 'success');
+  } catch (error) { toast(String(error), 'error'); }
+}
+async function queuePaths(tabId, paths) {
+  if (!paths.length) { toast('Nothing to download here.', 'normal'); return; }
+  const tab = archiveTab(tabId);
+  if (!tab?.archive) return;
+  try {
+    const items = await invoke('queue_downloads', { request: { archiveId: tab.archive.id, paths } });
+    await refreshLibrary();
+    if (items.length) toast(`${items.length} ${items.length === 1 ? 'file' : 'files'} added to the sequential queue.`, 'success');
+    else toast('Already in your library.', 'normal');
+  } catch (error) { toast(String(error), 'error'); }
+}
+
+// Debounced: expanding or collapsing several folders writes the UI state once.
+function scheduleUiStateSave() {
+  if (uiStateSaveTimer) clearTimeout(uiStateSaveTimer);
+  uiStateSaveTimer = setTimeout(async () => {
+    uiStateSaveTimer = null;
+    try { await invoke('save_ui_state', { ui: { libraryExpanded: [...state.libraryExpanded] } }); } catch { /* browser preview fallback */ }
+  }, 400);
+}
+
+async function pickDownloadFolder() {
+  try {
+    const path = await invoke('select_download_folder');
+    if (!path) return;
+    state.settings = await invoke('save_settings', { settings: { ...state.settings, downloadRoot: path } });
+    toast(`Downloads will now go to ${path}.`, 'success');
+  } catch (error) { toast(String(error), 'error'); }
+}
+
+function openSettings() {
+  state.settingsDraft = structuredClone(state.settings);
+  state.settingsOpen = true;
+  renderSettingsOverlay();
 }
 
 function patchLibraryStats() {
@@ -638,9 +813,7 @@ async function importLocal() {
   } catch (error) { toast(String(error), 'error'); }
 }
 async function queueSelection(tabId) {
-  const tab = archiveTab(tabId); const paths = [...(state.selections.get(tabId) || [])];
-  if (!paths.length) return;
-  try { const items = await invoke('queue_downloads', { request: { archiveId: tab.archive.id, paths } }); await refreshLibrary(); toast(`${items.length} ${items.length === 1 ? 'file' : 'files'} added to the sequential queue.`, 'success'); } catch (error) { toast(String(error), 'error'); }
+  await queuePaths(tabId, [...(state.selections.get(tabId) || [])]);
 }
 async function clearLibrary() {
   try { state.downloads = await invoke('clear_library'); patchLibraryView(); toast('Library data cleared.', 'success'); } catch (error) { toast(String(error), 'error'); }
@@ -691,15 +864,25 @@ document.addEventListener('change', event => {
   }
 });
 // `toggle` does not bubble, so capture it at the document level. Library folders
-// remember their expansion here instead of in the DOM, which re-renders used to wipe.
+// start collapsed; the ones the user expands are remembered here instead of in
+// the DOM (which re-renders used to wipe) and persist across app restarts.
 document.addEventListener('toggle', event => {
   const details = event.target;
   if (!(details instanceof HTMLDetailsElement) || !details.dataset.libDetails) return;
   const key = details.dataset.libDetails;
-  if (details.open) state.libraryCollapsed.delete(key); else state.libraryCollapsed.add(key);
+  if (details.open) state.libraryExpanded.add(key); else state.libraryExpanded.delete(key);
+  scheduleUiStateSave();
 }, true);
 document.addEventListener('click', event => {
   if (!(event.target instanceof Element)) return;
+  const menuItem = event.target.closest('[data-menu-item]');
+  if (menuItem) {
+    const item = contextMenu.items[Number(menuItem.dataset.menuItem)];
+    closeContextMenu();
+    if (typeof item?.run === 'function') item.run();
+    return;
+  }
+  if (contextMenu.open) { closeContextMenu(); return; }
   if (event.target.matches('[data-settings-backdrop]')) { closeSettings(); return; }
   if (event.target.closest('[data-folder-select]')) return;
   const target = event.target.closest('[data-action], [data-tab], [data-close-tab], [data-folder-toggle], [data-folder], [data-theme], [data-remove-proxy]'); if (!target) return;
@@ -745,11 +928,26 @@ document.addEventListener('click', event => {
   }
   switch (target.dataset.action) {
     case 'new-tab': newTab(); break;
-    case 'settings':
-      state.settingsDraft = structuredClone(state.settings);
-      state.settingsOpen = true;
-      renderSettingsOverlay();
+    case 'header-menu': {
+      const button = document.querySelector('.header-menu');
+      const rect = button?.getBoundingClientRect();
+      const anchorRight = rect?.right ?? (window.innerWidth || 1200);
+      showContextMenu(Math.max(8, anchorRight - 224), (rect?.bottom || 60) + 6, [
+        { icon: 'folder', label: 'Downloads location…', run: pickDownloadFolder },
+        { icon: 'archive', label: 'Open downloads folder', run: openDownloadsFolder },
+        'sep',
+        { icon: 'gear', label: 'Settings', run: openSettings }
+      ]);
       break;
+    }
+    case 'pick-download-folder': {
+      if (!state.settingsDraft) break;
+      invoke('select_download_folder')
+        .then(path => { if (path) { state.settingsDraft.downloadRoot = path; renderSettingsOverlay(); } })
+        .catch(error => toast(String(error), 'error'));
+      break;
+    }
+    case 'settings': openSettings(); break;
     case 'close-settings': closeSettings(); break;
     case 'clear-library': clearLibrary(); break;
     case 'local-import': importLocal(); break;
@@ -773,8 +971,20 @@ document.addEventListener('click', event => {
   }
 });
 
+// The webview's browser menu is replaced by ArkHive's own context menus:
+// one place for every "depending on where clicked and when and how" action.
+document.addEventListener('contextmenu', event => {
+  if (!(event.target instanceof Element)) return;
+  event.preventDefault();
+  showContextMenu(event.clientX || 0, event.clientY || 0, contextMenuItemsFor(event.target));
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') closeContextMenu();
+});
+
 async function boot() {
   try { state.settings = await invoke('get_settings'); } catch { /* browser preview fallback */ }
+  try { const ui = await invoke('get_ui_state'); state.libraryExpanded = new Set(ui?.libraryExpanded || []); } catch { /* browser preview fallback */ }
   try { await refreshLibrary(); } catch { /* browser preview fallback */ }
   try { await listen('download-progress', event => {
     const item = event.payload;

@@ -3,21 +3,21 @@
 mod state;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
 };
 
 use arkhive_core::{
     build_index_cached,
     config::{save_json, Settings},
-    extract::{ExtractOptions, Extractor},
+    extract::{output_path, ExtractOptions, Extractor},
     import::parse_import,
     library::{DownloadRecord, SavedSource},
     progress::IndexTracker,
     ArchiveInfo, ArchiveSession, ArchiveSource,
 };
 use serde::Deserialize;
-use state::{config_dir, index_cache, mark_dirty, save_library, AppState, QueueState};
+use state::{config_dir, index_cache, mark_dirty, save_library, write_ui_state, AppState, QueueState};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
@@ -79,6 +79,7 @@ async fn save_settings(settings: Settings, app: AppHandle, state: State<'_, AppS
     let previous = std::mem::replace(&mut *state.settings.lock().await, settings.clone());
     if previous.persist_library && !settings.persist_library {
         if let Some(cache) = index_cache(&previous) { cache.clear().map_err(|e| e.to_string())?; }
+        if let Some(dir) = config_dir() { let _ = std::fs::remove_file(dir.join("ui.json")); }
     }
     mark_dirty(&app);
     Ok(settings)
@@ -140,6 +141,170 @@ async fn queue_downloads(request: QueueRequest, app: AppHandle, state: State<'_,
 
 #[tauri::command]
 async fn get_library(state: State<'_, AppState>) -> std::result::Result<Vec<DownloadRecord>, String> { Ok(state.library.lock().await.records.clone()) }
+
+// --- Reopening archives from saved download info ---------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReopenRequest {
+    archive_id: String,
+}
+
+/// Re-opens an archive whose download info is in the library. The index comes
+/// from the on-disk cache while size, ETag and Last-Modified are unchanged, so
+/// this normally costs no bandwidth and lands in the same library group again.
+#[tauri::command]
+async fn reopen_archive(request: ReopenRequest, state: State<'_, AppState>) -> std::result::Result<ArchiveInfo, String> {
+    session_for(&state, &request.archive_id).await.map(|session| session.info.clone())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveRequest {
+    ids: Vec<String>,
+}
+
+/// Forgets the listed downloads and, once no record refers to it, the saved
+/// source. A file that is being written right now cannot be stopped mid-flight;
+/// its task just writes no further updates once it finishes.
+#[tauri::command]
+async fn remove_library_records(request: RemoveRequest, app: AppHandle, state: State<'_, AppState>) -> std::result::Result<Vec<DownloadRecord>, String> {
+    {
+        let mut library = state.library.lock().await;
+        let removed: std::collections::HashSet<&str> = request.ids.iter().map(String::as_str).collect();
+        library.records.retain(|record| !removed.contains(record.id.as_str()));
+        library.prune();
+        state.queue.lock().await.items.retain(|id| !removed.contains(id.as_str()));
+    }
+    save_library(&state).await;
+    let _ = app.emit("library-changed", ());
+    Ok(state.library.lock().await.records.clone())
+}
+
+// --- Opening downloads in the system file manager and default apps ----------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordRequest {
+    record_id: String,
+}
+
+/// Where a library record was (or will be) written, derived from the download
+/// root — the webview never gets to pick a path for us to open.
+async fn record_output_path(state: &AppState, record_id: &str) -> std::result::Result<PathBuf, String> {
+    let record = state.library.lock().await.records.iter().find(|record| record.id == record_id).cloned()
+        .ok_or_else(|| "this file is no longer in the library".to_string())?;
+    let root = state.settings.lock().await.download_root();
+    output_path(&root, &record.archive_name, &record.path).map_err(|e| e.to_string())
+}
+
+/// Hands a path to the OS: folders open in the file manager, files open with
+/// their default application, and `reveal` asks the file manager to show the
+/// item in its folder with it selected where the platform allows that.
+fn system_open(path: &Path, reveal: bool) -> std::result::Result<(), String> {
+    #[allow(unused_mut)]
+    let mut command = {
+        #[cfg(target_os = "windows")]
+        {
+            // `explorer <folder>` opens a window on that folder; `/select,` reveals a file.
+            let mut command = std::process::Command::new("explorer");
+            if reveal { command.arg(format!("/select,{}", path.display())); } else { command.arg(path); }
+            command
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut command = std::process::Command::new("open");
+            if reveal { command.arg("-R"); }
+            command.arg(path);
+            command
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            // Desktop Linux has no portable "select this file"; revealing opens the folder.
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(if reveal { path.parent().unwrap_or(path) } else { path });
+            command
+        }
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, same as the 7-Zip spawn
+    }
+    command.spawn().map(|_| ()).map_err(|error| format!("could not open '{}' with the system handler: {error}", path.display()))
+}
+
+fn open_folder(folder: &Path) -> std::result::Result<(), String> {
+    if !folder.is_dir() {
+        return Err(format!("'{}' does not exist on disk yet — download something into it first", folder.display()));
+    }
+    system_open(folder, false)
+}
+
+/// Opens a downloaded file with the application the system associates with it.
+#[tauri::command]
+async fn open_library_file(request: RecordRequest, state: State<'_, AppState>) -> std::result::Result<(), String> {
+    let path = record_output_path(&state, &request.record_id).await?;
+    if !path.is_file() {
+        return Err(format!("'{}' is not on disk — it may have been moved, renamed, or never downloaded", path.display()));
+    }
+    system_open(&path, false)
+}
+
+/// Reveals a downloaded file in its folder, with the file selected.
+#[tauri::command]
+async fn reveal_library_file(request: RecordRequest, state: State<'_, AppState>) -> std::result::Result<(), String> {
+    let path = record_output_path(&state, &request.record_id).await?;
+    if !path.exists() {
+        return Err(format!("'{}' is not on disk — it may have been moved, renamed, or never downloaded", path.display()));
+    }
+    system_open(&path, true)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderRequest {
+    group: String,
+    path: String,
+}
+
+/// Opens a library folder — the archive's own folder when `path` is empty — in
+/// the system file manager.
+#[tauri::command]
+async fn open_library_folder(request: FolderRequest, state: State<'_, AppState>) -> std::result::Result<(), String> {
+    let root = state.settings.lock().await.download_root();
+    let folder = output_path(&root, &request.group, &request.path).map_err(|e| e.to_string())?;
+    open_folder(&folder)
+}
+
+/// Opens the download root itself in the system file manager.
+#[tauri::command]
+async fn open_downloads_folder(state: State<'_, AppState>) -> std::result::Result<(), String> {
+    let root = state.settings.lock().await.download_root();
+    open_folder(&root)
+}
+
+/// Native folder picker for the download location; `None` when cancelled.
+#[tauri::command]
+async fn select_download_folder() -> std::result::Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await.map_err(|e| e.to_string())
+        .map(|choice| choice.map(|path| path.to_string_lossy().to_string()))
+}
+
+// --- UI-only preferences ----------------------------------------------------
+
+#[tauri::command]
+async fn get_ui_state(state: State<'_, AppState>) -> std::result::Result<state::UiState, String> {
+    Ok(state.ui.lock().await.clone())
+}
+
+#[tauri::command]
+async fn save_ui_state(ui: state::UiState, state: State<'_, AppState>) -> std::result::Result<(), String> {
+    *state.ui.lock().await = ui;
+    write_ui_state(&state).await;
+    Ok(())
+}
 
 async fn update_record(app: &AppHandle, state: &AppState, id: &str, action: impl FnOnce(&mut DownloadRecord)) {
     let record = {
@@ -218,7 +383,15 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![import_archive, select_local_archive, import_local_archive, get_settings, save_settings, clear_library, queue_downloads, get_library])
+        .invoke_handler(tauri::generate_handler![
+            import_archive, select_local_archive, import_local_archive,
+            get_settings, save_settings, clear_library,
+            queue_downloads, get_library,
+            reopen_archive, remove_library_records,
+            open_library_file, reveal_library_file, open_library_folder, open_downloads_folder,
+            select_download_folder,
+            get_ui_state, save_ui_state
+        ])
         .build(tauri::generate_context!())
         .expect("error while running ArkHive")
         .run(|app, event| {
