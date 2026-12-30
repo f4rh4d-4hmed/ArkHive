@@ -18,6 +18,12 @@ const $ = selector => document.querySelector(selector);
 const text = selector => [...document.querySelectorAll(selector)].map(node => node.textContent.trim());
 const click = selector => $(selector).click();
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+// The three-dot button opens a menu now; Settings is one item in it.
+const openSettingsPanel = () => {
+  click('[data-action="header-menu"]');
+  [...document.querySelectorAll('.context-menu .menu-item')].find(item => item.textContent.includes('Settings')).click();
+};
+const rightClick = selector => $(selector).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
 function type(selector, value) {
   const input = $(selector);
   input.value = value;
@@ -48,6 +54,7 @@ beforeEach(() => {
   document.body.innerHTML = '<main id="app"></main><div id="toast-region"></div>';
   replies = {
     get_settings: () => ({ chunkMib: 4, speedLimitMbps: 0, theme: 'dark', proxies: [] }),
+    get_ui_state: () => ({ libraryExpanded: [] }),
     get_library: () => [],
     import_archive: () => structuredClone(archive)
   };
@@ -121,12 +128,12 @@ describe('archive view', () => {
 describe('settings', () => {
   it('discards edits on Cancel', async () => {
     await boot();
-    click('[data-action="settings"]');
+    openSettingsPanel();
     click('.theme-switch [data-theme="light"]');
     type('[name="chunkMib"]', '32');
     click('footer [data-action="close-settings"]');
     expect(document.documentElement.dataset.theme).toBe('dark');
-    click('[data-action="settings"]');
+    openSettingsPanel();
     expect($('[name="chunkMib"]').value).toBe('4');
   });
 });
@@ -160,7 +167,7 @@ describe('library persistence', () => {
     await boot();
     click('[data-tab="library"]');
     expect($('.archive-root .format-chip').textContent).toBe('7z');
-    click('[data-action="settings"]');
+    openSettingsPanel();
     click('[data-action="clear-library"]');
     await vi.waitFor(() => expect($('.library-empty')).not.toBeNull());
   });
@@ -169,7 +176,7 @@ describe('library persistence', () => {
     let saved;
     replies.save_settings = ({ settings }) => { saved = settings; return settings; };
     await boot();
-    click('[data-action="settings"]');
+    openSettingsPanel();
     $('[name="persistLibrary"]').click();
     click('#settings-form [type="submit"]');
     await vi.waitFor(() => expect(saved?.persistLibrary).toBe(false));
@@ -185,7 +192,7 @@ describe('library keeps its shape while progress streams in', () => {
     details.dispatchEvent(new Event('toggle'));
   }
 
-  it('patches the one record row instead of re-rendering, keeping folders collapsed', async () => {
+  it('patches the one record row instead of re-rendering, keeping folders expanded', async () => {
     replies.get_library = () => [structuredClone(record)];
     const handlers = {};
     listen.mockImplementation(async (name, handler) => { handlers[name] = handler; return () => {}; });
@@ -198,32 +205,34 @@ describe('library keeps its shape while progress streams in', () => {
     await settle();
     expect($('[data-record="r1"]')).toBe(row);
     expect($('.library-branch details')).toBe(details);
-    expect(details.open).toBe(false);
+    expect(details.open).toBe(true);
     expect($('.download-meta').textContent).toContain('5 B / 10 B');
     expect($('[data-lib-stat="transferred"]').textContent).toBe('5 B');
     expect($('[data-lib-headline]').textContent).toContain('1 downloading');
   });
 
-  it('remembers expanded folders and archive groups across tab switches', async () => {
+  it('starts collapsed and remembers expanded folders and groups across tab switches', async () => {
     replies.get_library = () => [
       { id: 'r1', ...record, downloaded: 10, status: 'complete' },
       { id: 'r2', archiveName: 'pack.zip', path: 'docs/guide.txt', size: 10, downloaded: 10, status: 'complete' }
     ];
     await boot();
     click('[data-tab="library"]');
+    expect($('.archive-root > details').open).toBe(false);
+    expect($('.library-branch details').open).toBe(false);
     const group = $('.archive-root > details');
     const branch = $('.library-branch details');
     toggle(group);
     toggle(branch);
     click('.tab-add');
     click('[data-tab="library"]');
-    expect($('.archive-root > details').open).toBe(false);
-    expect($('.library-branch details').open).toBe(false);
+    expect($('.archive-root > details').open).toBe(true);
+    expect($('.library-branch details').open).toBe(true);
     toggle($('.archive-root > details'));
     click('.tab-add');
     click('[data-tab="library"]');
-    expect($('.archive-root > details').open).toBe(true);
-    expect($('.library-branch details').open).toBe(false);
+    expect($('.archive-root > details').open).toBe(false);
+    expect($('.library-branch details').open).toBe(true);
   });
 });
 
@@ -232,7 +241,7 @@ describe('settings proxy rows update in place', () => {
     let saved;
     replies.save_settings = ({ settings }) => { saved = settings; return settings; };
     await boot();
-    click('[data-action="settings"]');
+    openSettingsPanel();
     const backdrop = $('[data-settings-backdrop]');
     click('[data-action="add-proxy"]');
     expect(document.querySelectorAll('.proxy-row').length).toBe(1);
@@ -274,5 +283,156 @@ describe('archive selection updates without a rebuild', () => {
     expect($('.download-button b').textContent).toBe('2');
     click('[data-action="clear-selection"]');
     expect($('.download-button').disabled).toBe(true);
+  });
+});
+
+describe('right-click context menus', () => {
+  const record = { id: 'r1', archiveId: 'a1', archiveName: 'pack.zip', path: 'docs/readme.txt', size: 10, downloaded: 10, status: 'complete' };
+
+  it('suppresses the webview browser menu everywhere, showing nothing on empty space', async () => {
+    await boot();
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    $('.import-view').dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect($('.context-menu')).toBeNull();
+  });
+
+  it('opens, reveals and removes a downloaded file', async () => {
+    const calls = [];
+    replies.get_library = () => [structuredClone(record)];
+    replies.open_library_file = ({ request }) => { calls.push(['open', request.recordId]); return null; };
+    replies.reveal_library_file = ({ request }) => { calls.push(['reveal', request.recordId]); return null; };
+    replies.remove_library_records = ({ request }) => { calls.push(['remove', request.ids]); return []; };
+    await boot();
+    click('[data-tab="library"]');
+    rightClick('[data-record="r1"]');
+    expect(text('.context-menu .menu-item span')).toEqual(['Open', 'Show in folder', 'Remove from list']);
+    click('.context-menu .menu-item');
+    expect(calls).toEqual([['open', 'r1']]);
+    rightClick('[data-record="r1"]');
+    click('[data-menu-item="1"]');
+    expect(calls).toEqual([['open', 'r1'], ['reveal', 'r1']]);
+    rightClick('[data-record="r1"]');
+    click('[data-menu-item="3"]');
+    await vi.waitFor(() => expect(calls).toEqual([['open', 'r1'], ['reveal', 'r1'], ['remove', ['r1']]]));
+    expect($('.library-empty')).not.toBeNull();
+  });
+
+  it('reopens an archive from the library root in a new tab', async () => {
+    replies.get_library = () => [structuredClone(record)];
+    replies.reopen_archive = () => structuredClone(archive);
+    await boot();
+    click('[data-tab="library"]');
+    rightClick('.archive-root > details > summary');
+    expect(text('.context-menu .menu-item span')).toEqual(['Open in new tab', 'Open folder', 'Remove from list']);
+    click('.context-menu .menu-item');
+    await vi.waitFor(() => expect($('.archive-view')).not.toBeNull());
+    expect(text('.tab > span')).toEqual(['Library', 'New tab', 'pack.zip']);
+    expect(text('.tree-file span')).toEqual(['readme.txt', 'video.mp4']);
+  });
+
+  it('offers opening and emptying a library subfolder', async () => {
+    const calls = [];
+    replies.get_library = () => [
+      structuredClone(record),
+      { id: 'r2', archiveId: 'a1', archiveName: 'pack.zip', path: 'docs/guide.txt', size: 10, downloaded: 10, status: 'complete' }
+    ];
+    replies.open_library_folder = ({ request }) => { calls.push(['open-folder', request.group, request.path]); return null; };
+    replies.remove_library_records = ({ request }) => { calls.push(['remove', request.ids]); return []; };
+    await boot();
+    click('[data-tab="library"]');
+    rightClick('.library-branch > details > summary');
+    expect(text('.context-menu .menu-item span')).toEqual(['Open in new tab', 'Open folder', 'Remove from list']);
+    click('[data-menu-item="1"]');
+    expect(calls).toEqual([['open-folder', 'pack.zip', 'docs']]);
+    rightClick('.library-branch > details > summary');
+    click('[data-menu-item="3"]');
+    await vi.waitFor(() => expect(calls).toEqual([['open-folder', 'pack.zip', 'docs'], ['remove', ['r1', 'r2']]]));
+  });
+});
+
+describe('library folders persist their expansion across restarts', () => {
+  const records = [
+    { id: 'r1', archiveId: 'a1', archiveName: 'pack.zip', path: 'docs/readme.txt', size: 10, downloaded: 10, status: 'complete' }
+  ];
+  const rootKey = JSON.stringify(['pack.zip', '']);
+  const branchKey = JSON.stringify(['pack.zip', 'docs']);
+
+  function toggle(details) {
+    details.open = !details.open;
+    details.dispatchEvent(new Event('toggle'));
+  }
+
+  it('saves what the user expands', async () => {
+    let saved;
+    replies.get_library = () => records.map(record => ({ ...record }));
+    replies.save_ui_state = ({ ui }) => { saved = ui; return null; };
+    await boot();
+    click('[data-tab="library"]');
+    expect($('.archive-root > details').open).toBe(false);
+    toggle($('.archive-root > details'));
+    await vi.waitFor(() => expect(saved?.libraryExpanded).toEqual([rootKey]));
+  });
+
+  it('restores expansion saved before the app was closed', async () => {
+    replies.get_library = () => records.map(record => ({ ...record }));
+    replies.get_ui_state = () => ({ libraryExpanded: [rootKey, branchKey] });
+    await boot();
+    click('[data-tab="library"]');
+    expect($('.archive-root > details').open).toBe(true);
+    expect($('.library-branch details').open).toBe(true);
+  });
+});
+
+describe('three-dot header menu', () => {
+  it('picks a downloads folder and saves it immediately', async () => {
+    let saved;
+    replies.select_download_folder = () => 'E:\\ExternalStorage';
+    replies.save_settings = ({ settings }) => { saved = settings; return settings; };
+    await boot();
+    click('[data-action="header-menu"]');
+    expect(text('.context-menu .menu-item span')).toEqual(['Downloads location…', 'Open downloads folder', 'Settings']);
+    click('.context-menu .menu-item');
+    await vi.waitFor(() => expect(saved?.downloadRoot).toBe('E:\\ExternalStorage'));
+    expect($('#toast-region').textContent).toContain('E:\\ExternalStorage');
+  });
+
+  it('opens the downloads folder on demand', async () => {
+    const calls = [];
+    replies.open_downloads_folder = () => { calls.push('open'); return null; };
+    await boot();
+    click('[data-action="header-menu"]');
+    click('[data-menu-item="1"]');
+    await vi.waitFor(() => expect(calls).toEqual(['open']));
+  });
+
+  it('lets the settings panel change the downloads location', async () => {
+    let saved;
+    replies.select_download_folder = () => 'D:\\Archives';
+    replies.save_settings = ({ settings }) => { saved = settings; return settings; };
+    await boot();
+    openSettingsPanel();
+    expect($('.location-path').textContent).toBe('Default downloads folder');
+    click('[data-action="pick-download-folder"]');
+    await vi.waitFor(() => expect($('.location-path').textContent).toBe('D:\\Archives'));
+    click('#settings-form [type="submit"]');
+    await vi.waitFor(() => expect(saved?.downloadRoot).toBe('D:\\Archives'));
+  });
+});
+
+describe('archive view quick actions from the context menu', () => {
+  it('downloads a single file and a whole folder', async () => {
+    const queued = [];
+    replies.queue_downloads = ({ request }) => { queued.push(request.paths); return request.paths.map(() => ({})); };
+    await boot();
+    await openArchive();
+    rightClick('[data-file-select="video.mp4"]');
+    expect(text('.context-menu .menu-item span')).toEqual(['Download this file']);
+    click('.context-menu .menu-item');
+    await vi.waitFor(() => expect(queued).toEqual([['video.mp4']]));
+    rightClick('.tree-folder > .folder-row');
+    expect(text('.context-menu .menu-item span')).toEqual(['Download folder']);
+    click('.context-menu .menu-item');
+    await vi.waitFor(() => expect(queued).toEqual([['video.mp4'], ['docs/readme.txt']]));
   });
 });
