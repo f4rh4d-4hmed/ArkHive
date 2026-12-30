@@ -13,7 +13,14 @@ npm.cmd run dev
 `cargo test --workspace` or `cargo build` on a fresh clone, fetch it once with `npm run sidecars`
 (on Linux and macOS, `npm test` runs the UI tests).
 
-Downloads are placed in `~/Downloads/<archive name or the name of biggest folder in the archive>/`.
+Downloads are placed in `~/Downloads/<archive name or the name of biggest folder in the archive>/` by default.
+Pick another destination — any drive, including external storage — from the three-dot menu ("Downloads location…")
+or Settings; everything ArkHive writes, temporary fragments included, lands inside that folder.
+
+Right-clicking replaces the webview's browser menu with ArkHive's own context menus: downloaded files open
+with their system default app or are revealed in their folder, library folders open in the file manager,
+an archive's saved download info re-opens it in a new tab (the index comes from cache), rows and whole
+groups can be removed from the list, and files or folders inside an open archive can be queued directly.
 
 ## Current format behavior
 
@@ -22,7 +29,8 @@ Downloads are placed in `~/Downloads/<archive name or the name of biggest folder
 - 7z: fetches only the headers to list, and only the compressed block holding a file to extract it. In a solid archive that block can be large; the size is shown before you download.
 - RAR4/older, split archives, encrypted entries, compressed entries in solid RAR, and unsupported ZIP compression methods are rejected with a clear error rather than silently downloading the entire archive.
 
-The library and queue are saved between launches (switch this off in settings). Links are saved; custom request
+The library and queue are saved between launches (switch this off in settings), and library folders start
+collapsed — the ones you expand are remembered too. Links are saved; custom request
 headers and proxy credentials are not, so queued files from such links must be imported again after a restart.
 An archive opened before is not re-indexed while its size, ETag and Last-Modified are unchanged.
 

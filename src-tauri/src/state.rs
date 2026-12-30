@@ -8,8 +8,17 @@ use std::{
 };
 
 use arkhive_core::{cache::IndexCache, config::{load_json, save_json, Settings}, library::Library, ArchiveSession};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use tokio::sync::{Mutex, RwLock};
+
+/// UI-only preferences the app should remember between launches: which library
+/// folders the user expanded. Folders start collapsed; these keys opt them in.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct UiState {
+    pub library_expanded: Vec<String>,
+}
 
 #[derive(Default)]
 pub(crate) struct QueueState {
@@ -22,6 +31,7 @@ pub(crate) struct AppState {
     pub(crate) library: Mutex<Library>,
     pub(crate) queue: Mutex<QueueState>,
     pub(crate) settings: Mutex<Settings>,
+    pub(crate) ui: Mutex<UiState>,
     pub(crate) proxy_turn: AtomicUsize,
     save_pending: AtomicBool,
 }
@@ -43,12 +53,17 @@ impl AppState {
             Some(dir) if settings.persist_library => load_json(&dir.join("library.json")),
             _ => Library::default(),
         };
+        let ui: UiState = match &dir {
+            Some(dir) if settings.persist_library => load_json(&dir.join("ui.json")),
+            _ => UiState::default(),
+        };
         let queued = library.resume();
         Self {
             archives: RwLock::default(),
             library: Mutex::new(library),
             queue: Mutex::new(QueueState { items: queued.into(), running: false }),
             settings: Mutex::new(settings),
+            ui: Mutex::new(ui),
             proxy_turn: AtomicUsize::new(0),
             save_pending: AtomicBool::new(false),
         }
@@ -77,6 +92,24 @@ pub(crate) async fn save_library(state: &AppState) {
     let persist = state.settings.lock().await.persist_library;
     // The lock is held while writing, so an older snapshot can never overwrite a newer one.
     write_library(&mut *state.library.lock().await, persist);
+}
+
+/// Writes (or, with persistence off, removes) the UI-only preferences file.
+pub(crate) async fn write_ui_state(state: &AppState) {
+    let persist = state.settings.lock().await.persist_library;
+    let Some(path) = config_dir().map(|dir| dir.join("ui.json")) else { return };
+    let result = if persist {
+        let ui = state.ui.lock().await.clone();
+        save_json(&path, &ui)
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    };
+    if let Err(error) = result {
+        eprintln!("arkhive: could not save the UI state: {error}");
+    }
 }
 
 /// Saves at most once per 500 ms, however many changes arrive.
