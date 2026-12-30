@@ -175,3 +175,104 @@ describe('library persistence', () => {
     await vi.waitFor(() => expect(saved?.persistLibrary).toBe(false));
   });
 });
+
+describe('library keeps its shape while progress streams in', () => {
+  const record = { id: 'r1', archiveName: 'pack.zip', path: 'docs/readme.txt', size: 10, downloaded: 0, status: 'downloading' };
+
+  function toggle(details) {
+    // jsdom does not implement the toggle event; the browser fires it on every open change.
+    details.open = !details.open;
+    details.dispatchEvent(new Event('toggle'));
+  }
+
+  it('patches the one record row instead of re-rendering, keeping folders collapsed', async () => {
+    replies.get_library = () => [structuredClone(record)];
+    const handlers = {};
+    listen.mockImplementation(async (name, handler) => { handlers[name] = handler; return () => {}; });
+    await boot();
+    click('[data-tab="library"]');
+    const details = $('.library-branch details');
+    toggle(details);
+    const row = $('[data-record="r1"]');
+    handlers['download-progress']({ payload: { ...record, downloaded: 5 } });
+    await settle();
+    expect($('[data-record="r1"]')).toBe(row);
+    expect($('.library-branch details')).toBe(details);
+    expect(details.open).toBe(false);
+    expect($('.download-meta').textContent).toContain('5 B / 10 B');
+    expect($('[data-lib-stat="transferred"]').textContent).toBe('5 B');
+    expect($('[data-lib-headline]').textContent).toContain('1 downloading');
+  });
+
+  it('remembers expanded folders and archive groups across tab switches', async () => {
+    replies.get_library = () => [
+      { id: 'r1', ...record, downloaded: 10, status: 'complete' },
+      { id: 'r2', archiveName: 'pack.zip', path: 'docs/guide.txt', size: 10, downloaded: 10, status: 'complete' }
+    ];
+    await boot();
+    click('[data-tab="library"]');
+    const group = $('.archive-root > details');
+    const branch = $('.library-branch details');
+    toggle(group);
+    toggle(branch);
+    click('.tab-add');
+    click('[data-tab="library"]');
+    expect($('.archive-root > details').open).toBe(false);
+    expect($('.library-branch details').open).toBe(false);
+    toggle($('.archive-root > details'));
+    click('.tab-add');
+    click('[data-tab="library"]');
+    expect($('.archive-root > details').open).toBe(true);
+    expect($('.library-branch details').open).toBe(false);
+  });
+});
+
+describe('settings proxy rows update in place', () => {
+  it('adds and removes rows without rebuilding the panel and keeps typed values', async () => {
+    let saved;
+    replies.save_settings = ({ settings }) => { saved = settings; return settings; };
+    await boot();
+    click('[data-action="settings"]');
+    const backdrop = $('[data-settings-backdrop]');
+    click('[data-action="add-proxy"]');
+    expect(document.querySelectorAll('.proxy-row').length).toBe(1);
+    expect(document.activeElement).toBe($('.proxy-url'));
+    type('[data-proxy-url]', 'http://proxy:8080');
+    click('[data-action="add-proxy"]');
+    expect(document.querySelectorAll('.proxy-row').length).toBe(2);
+    expect($('[data-settings-backdrop]')).toBe(backdrop);
+    const rows = document.querySelectorAll('.proxy-row');
+    rows[1].querySelector('[data-remove-proxy]').click();
+    expect(document.querySelectorAll('.proxy-row').length).toBe(1);
+    expect($('.proxy-url').value).toBe('http://proxy:8080');
+    expect($('[data-settings-backdrop]')).toBe(backdrop);
+    $('.proxy-row [data-remove-proxy]').click();
+    expect($('.no-proxy')).not.toBeNull();
+    click('#settings-form [type="submit"]');
+    await vi.waitFor(() => expect(saved?.proxies).toEqual([]));
+  });
+});
+
+describe('archive selection updates without a rebuild', () => {
+  it('syncs checkboxes, button count and summary in place', async () => {
+    await boot();
+    await openArchive();
+    const tree = $('[data-file-tree]');
+    click('[data-file-select="video.mp4"]');
+    expect($('[data-file-tree]')).toBe(tree);
+    expect($('.download-button b').textContent).toBe('1');
+    expect($('[data-selection-summary]').textContent).toContain('1 selected');
+    click('[data-folder-select="docs"]');
+    expect($('[data-file-tree]')).toBe(tree);
+    expect($('.download-button b').textContent).toBe('2');
+    expect($('[data-folder-select="docs"]').indeterminate).toBe(false);
+    click('[data-folder-select="docs"]');
+    expect($('.download-button b').textContent).toBe('1');
+    expect($('[data-selection-summary]').textContent).toContain('1 selected');
+    click('[data-action="select-all"]');
+    expect($('[data-file-tree]')).toBe(tree);
+    expect($('.download-button b').textContent).toBe('2');
+    click('[data-action="clear-selection"]');
+    expect($('.download-button').disabled).toBe(true);
+  });
+});
