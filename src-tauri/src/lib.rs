@@ -10,13 +10,13 @@ use std::{
 use arkhive_core::{
     build_index_cached,
     config::{save_json, Settings},
-    extract::{output_path, ExtractOptions, Extractor},
+    extract::{output_path, stale_partials, ExtractOptions, Extractor},
     import::parse_import,
-    library::{DownloadRecord, SavedSource},
+    library::{CancelOutcome, DownloadRecord, SavedSource, MAX_AUTO_RESTARTS},
     progress::IndexTracker,
-    ArchiveInfo, ArchiveSession, ArchiveSource,
+    ArchiveInfo, ArchiveSession, ArchiveSource, ArkError, CancellationToken,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use state::{config_dir, index_cache, mark_dirty, save_library, write_ui_state, AppState, QueueState};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
@@ -110,7 +110,7 @@ async fn selected_proxy(state: &AppState) -> Option<String> {
 }
 
 fn start_queue(app: &AppHandle, queue: &mut QueueState) {
-    if queue.running || queue.items.is_empty() { return; }
+    if queue.running || queue.paused || queue.items.is_empty() { return; }
     queue.running = true;
     let app = app.clone();
     tauri::async_runtime::spawn(async move { process_queue(app).await; });
@@ -126,7 +126,7 @@ async fn queue_downloads(request: QueueRequest, app: AppHandle, state: State<'_,
         let mut queue = state.queue.lock().await;
         library.sources.insert(session.info.id.clone(), SavedSource::of(&session));
         for entry in session.info.entries.iter().filter(|entry| entry.kind == "file" && wanted.contains(&entry.path)) {
-            if library.records.iter().any(|r| r.archive_id == session.info.id && r.path == entry.path && r.status != "failed") { continue; }
+            if library.records.iter().any(|r| r.archive_id == session.info.id && r.path == entry.path && !matches!(r.status.as_str(), "failed" | "cancelled")) { continue; }
             let record = DownloadRecord { id: Uuid::new_v4().to_string(), archive_id: session.info.id.clone(), archive_name: session.info.name.clone(), format: session.info.format.clone(), path: entry.path.clone(), size: entry.size, downloaded: 0, status: "queued".into(), error: None };
             queue.items.push_back(record.id.clone());
             created.push(record.clone());
@@ -165,20 +165,105 @@ struct RemoveRequest {
 }
 
 /// Forgets the listed downloads and, once no record refers to it, the saved
-/// source. A file that is being written right now cannot be stopped mid-flight;
-/// its task just writes no further updates once it finishes.
+/// source. A file that is being written right now stops at its next chunk
+/// boundary; its partial output is removed by the extract error path.
 #[tauri::command]
 async fn remove_library_records(request: RemoveRequest, app: AppHandle, state: State<'_, AppState>) -> std::result::Result<Vec<DownloadRecord>, String> {
-    {
+    let in_flight_token = {
         let mut library = state.library.lock().await;
         let removed: std::collections::HashSet<&str> = request.ids.iter().map(String::as_str).collect();
         library.records.retain(|record| !removed.contains(record.id.as_str()));
         library.prune();
-        state.queue.lock().await.items.retain(|id| !removed.contains(id.as_str()));
+        let mut queue = state.queue.lock().await;
+        queue.items.retain(|id| !removed.contains(id.as_str()));
+        queue.current.as_ref().filter(|(id, _)| removed.contains(id.as_str())).map(|(_, token)| token.clone())
+    };
+    if let Some(token) = in_flight_token { token.cancel(); }
+    save_library(&state).await;
+    let _ = app.emit("library-changed", ());
+    Ok(state.library.lock().await.records.clone())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelRequest {
+    ids: Vec<String>,
+}
+
+/// Cancels downloads: queued ones are dropped from the queue and the one that
+/// is downloading stops at its next chunk boundary — whatever it fetched so far
+/// is removed. Finished, failed and unknown records are left alone.
+#[tauri::command]
+async fn cancel_downloads(request: CancelRequest, app: AppHandle, state: State<'_, AppState>) -> std::result::Result<Vec<DownloadRecord>, String> {
+    let mut in_flight = vec![];
+    {
+        let mut library = state.library.lock().await;
+        let mut queue = state.queue.lock().await;
+        for id in &request.ids {
+            match library.cancel(id) {
+                CancelOutcome::Removed => { queue.items.retain(|queued| queued != id); }
+                CancelOutcome::InFlight => in_flight.push(id.clone()),
+                CancelOutcome::Unchanged => {}
+            }
+        }
+    }
+    for id in &in_flight {
+        let mut queue = state.queue.lock().await;
+        if let Some((current, token)) = queue.current.as_ref() {
+            if current == id { token.cancel(); }
+        }
     }
     save_library(&state).await;
     let _ = app.emit("library-changed", ());
     Ok(state.library.lock().await.records.clone())
+}
+
+/// Re-queues failed and cancelled downloads from the beginning.
+#[tauri::command]
+async fn retry_downloads(request: RemoveRequest, app: AppHandle, state: State<'_, AppState>) -> std::result::Result<Vec<DownloadRecord>, String> {
+    {
+        let mut library = state.library.lock().await;
+        let requeued = library.retry(&request.ids);
+        if !requeued.is_empty() {
+            let mut queue = state.queue.lock().await;
+            for id in &requeued { queue.items.push_back(id.clone()); }
+            start_queue(&app, &mut queue);
+        }
+    }
+    mark_dirty(&app);
+    let _ = app.emit("library-changed", ());
+    Ok(state.library.lock().await.records.clone())
+}
+
+/// Pauses the queue: no further files start until it is resumed, while the one
+/// that is downloading finishes. A restart resumes where it left off.
+#[tauri::command]
+async fn pause_queue(state: State<'_, AppState>) -> std::result::Result<bool, String> {
+    state.queue.lock().await.paused = true;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn resume_queue(app: AppHandle, state: State<'_, AppState>) -> std::result::Result<bool, String> {
+    {
+        let mut queue = state.queue.lock().await;
+        if !queue.paused { return Ok(false); }
+        queue.paused = false;
+        start_queue(&app, &mut queue);
+    }
+    let _ = app.emit("library-changed", ());
+    Ok(false)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueSnapshot {
+    paused: bool,
+}
+
+#[tauri::command]
+async fn get_queue_state(state: State<'_, AppState>) -> std::result::Result<QueueSnapshot, String> {
+    Ok(QueueSnapshot { paused: state.queue.lock().await.paused })
 }
 
 // --- Opening downloads in the system file manager and default apps ----------
@@ -318,21 +403,23 @@ async fn update_record(app: &AppHandle, state: &AppState, id: &str, action: impl
 }
 
 /// The live session for a record, re-indexing from the saved link after a restart.
-async fn session_for(state: &AppState, archive_id: &str) -> std::result::Result<ArchiveSession, String> {
+async fn session_for(state: &AppState, archive_id: &str) -> arkhive_core::Result<ArchiveSession> {
     if let Some(session) = state.archives.read().await.get(archive_id) { return Ok(session.clone()); }
-    let saved = state.library.lock().await.sources.get(archive_id).cloned().ok_or("archive session expired")?;
-    let source = saved.source().ok_or("this link used custom headers or a proxy, which are not saved; import it again, then re-queue the file")?;
+    let saved = state.library.lock().await.sources.get(archive_id).cloned()
+        .ok_or_else(|| ArkError::msg("archive session expired"))?;
+    let source = saved.source().ok_or_else(|| ArkError::msg("this link used custom headers or a proxy, which are not saved; import it again, then re-queue the file"))?;
     let settings = state.settings.lock().await.clone();
     let source = source.with_options(settings.net_options());
-    let mut session = build_index_cached(&source, None, index_cache(&settings).as_ref()).await.map_err(|e| e.to_string())?;
+    let mut session = build_index_cached(&source, None, index_cache(&settings).as_ref()).await?;
     session.info.id = archive_id.to_string();
     state.archives.write().await.insert(archive_id.to_string(), session.clone());
     Ok(session)
 }
 
-async fn download(app: &AppHandle, state: &AppState, extractor: &mut Extractor, record: &DownloadRecord) -> std::result::Result<(), String> {
+async fn download(app: &AppHandle, state: &AppState, extractor: &mut Extractor, record: &DownloadRecord, token: &CancellationToken) -> arkhive_core::Result<()> {
     let session = session_for(state, &record.archive_id).await?;
-    let entry = session.info.entries.iter().find(|entry| entry.path == record.path).ok_or("this file is no longer in the archive")?;
+    let entry = session.info.entries.iter().find(|entry| entry.path == record.path)
+        .ok_or_else(|| ArkError::msg("this file is no longer in the archive"))?;
     let source = session.source.with_proxy(selected_proxy(state).await);
     let settings = state.settings.lock().await.clone();
     let options = ExtractOptions { root: settings.download_root(), chunk: settings.chunk_mib.clamp(1, 64) as usize * 1024 * 1024, speed_mbps: settings.speed_limit_mbps };
@@ -347,7 +434,7 @@ async fn download(app: &AppHandle, state: &AppState, extractor: &mut Extractor, 
             update_record(&app, &state, &id, |r| if r.status == "downloading" { r.downloaded = downloaded }).await;
         });
     };
-    extractor.extract(&session, &source, entry, &options, progress).await.map(|_| ()).map_err(|e| e.to_string())
+    extractor.extract(&session, &source, entry, &options, Some(token), progress).await.map(|_| ())
 }
 
 async fn process_queue(app: AppHandle) {
@@ -356,6 +443,7 @@ async fn process_queue(app: AppHandle) {
         let state = app.state::<AppState>();
         let id = {
             let mut queue = state.queue.lock().await;
+            if queue.paused { queue.running = false; return; }
             match queue.items.pop_front() {
                 Some(id) => id,
                 None => { queue.running = false; return; }
@@ -364,9 +452,41 @@ async fn process_queue(app: AppHandle) {
         let record = state.library.lock().await.records.iter().find(|record| record.id == id).cloned();
         let Some(record) = record else { continue; };
         update_record(&app, &state, &id, |record| { record.status = "downloading".into(); record.error = None; }).await;
-        match download(&app, &state, &mut extractor, &record).await {
-            Ok(()) => update_record(&app, &state, &id, |record| { record.status = "complete".into(); record.downloaded = record.size; }).await,
-            Err(error) => update_record(&app, &state, &id, |record| { record.status = "failed".into(); record.error = Some(error); }).await,
+        let token = CancellationToken::new();
+        state.queue.lock().await.current = Some((id.clone(), token.clone()));
+        let outcome = download(&app, &state, &mut extractor, &record, &token).await;
+        {
+            let mut queue = state.queue.lock().await;
+            if queue.current.as_ref().is_some_and(|(current, _)| current == &id) { queue.current = None; }
+        }
+        // A command may have rewritten the record while the download ran, so no
+        // outcome below may clobber a decision that was already made.
+        match outcome {
+            Ok(()) => update_record(&app, &state, &id, |r| if r.status == "downloading" { r.status = "complete".into(); r.downloaded = r.size; }).await,
+            Err(error) if error.is_cancelled() => {
+                update_record(&app, &state, &id, |r| if r.status == "downloading" { r.status = "cancelled".into(); r.downloaded = 0; }).await;
+            }
+            Err(error) if error.is_retryable() => {
+                let restart = {
+                    let library = state.library.lock().await;
+                    match library.records.iter().find(|r| r.id == id) {
+                        Some(record) if record.status == "downloading" => record.attempts < MAX_AUTO_RESTARTS - 1,
+                        _ => false,
+                    }
+                };
+                if restart {
+                    // A restart begins from byte zero, so clear the stale partials first.
+                    let settings = state.settings.lock().await.clone();
+                    for partial in stale_partials(&settings.download_root(), &record.archive_name, &record.path) {
+                        let _ = tokio::fs::remove_file(partial).await;
+                    }
+                    update_record(&app, &state, &id, |r| if r.status == "downloading" { r.status = "queued".into(); r.downloaded = 0; r.attempts += 1; }).await;
+                    state.queue.lock().await.items.push_back(id.clone());
+                } else {
+                    update_record(&app, &state, &id, |r| if r.status == "downloading" { r.status = "failed".into(); r.attempts = MAX_AUTO_RESTARTS; r.error = Some(format!("failed after {MAX_AUTO_RESTARTS} attempts: {error}")); }).await;
+                }
+            }
+            Err(error) => update_record(&app, &state, &id, |r| if r.status == "downloading" { r.status = "failed".into(); r.error = Some(error.to_string()); }).await,
         }
     }
 }
@@ -388,6 +508,8 @@ pub fn run() {
             get_settings, save_settings, clear_library,
             queue_downloads, get_library,
             reopen_archive, remove_library_records,
+            cancel_downloads, retry_downloads,
+            pause_queue, resume_queue, get_queue_state,
             open_library_file, reveal_library_file, open_library_folder, open_downloads_folder,
             select_download_folder,
             get_ui_state, save_ui_state

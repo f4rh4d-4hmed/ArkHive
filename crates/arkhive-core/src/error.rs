@@ -21,6 +21,9 @@ pub enum ArkError {
     /// The connection closed before the whole range arrived.
     #[error("truncated range response (wanted {wanted} bytes, got {got})")]
     Truncated { wanted: usize, got: usize },
+    /// The download was cancelled by the user; partial output has been removed.
+    #[error("download cancelled")]
+    Cancelled,
     #[error("network error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("file error: {0}")]
@@ -46,5 +49,9 @@ impl ArkError {
 
     pub fn is_range(&self) -> bool {
         matches!(self, Self::RangeUnsupported(_) | Self::RangeIgnored(_))
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
     }
 }

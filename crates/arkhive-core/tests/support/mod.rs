@@ -61,12 +61,12 @@ pub async fn open(name: &str) -> (RangeServer, ArchiveSession) {
 
 pub async fn extract_with(extractor: &mut Extractor, session: &ArchiveSession, path: &str, dir: &TempDir) -> Result<Vec<u8>> {
     let entry = session.info.entries.iter().find(|e| e.path == path).unwrap_or_else(|| panic!("no entry {path}"));
-    let out = extractor.extract(session, &session.source, entry, &ExtractOptions::new(dir.0.clone()), |_| {}).await?;
+    let out = extractor.extract(session, &session.source, entry, &ExtractOptions::new(dir.0.clone()), None, |_| {}).await?;
     Ok(std::fs::read(out).unwrap())
 }
 
 pub async fn extract(session: &ArchiveSession, path: &str, dir: &TempDir) -> Result<Vec<u8>> {
-    extract_with(&mut Extractor::default(), session, path, dir).await
+    extract_with(&mut Extractor::default(), session, path, dir)
 }
 
 /// Every regular file below `dir`: used to prove failures leave nothing behind.
@@ -166,7 +166,7 @@ pub fn rar_file(name: &str, data: &[u8], extra: &[u8], split_flags: u64) -> Vec<
     body.extend_from_slice(name.as_bytes());
     body.extend_from_slice(extra);
     let mut out = rar_block(&body);
-    out.extend_from_slice(data);
+    out.extend(data);
     out
 }
 

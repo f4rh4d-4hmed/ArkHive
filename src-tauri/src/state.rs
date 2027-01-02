@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use arkhive_core::{cache::IndexCache, config::{load_json, save_json, Settings}, library::Library, ArchiveSession};
+use arkhive_core::{cache::IndexCache, config::{load_json, save_json, Settings}, extract::WORK_DIR, library::Library, ArchiveSession, CancellationToken};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use tokio::sync::{Mutex, RwLock};
@@ -24,6 +24,10 @@ pub(crate) struct UiState {
 pub(crate) struct QueueState {
     pub(crate) items: VecDeque<String>,
     pub(crate) running: bool,
+    /// While paused, no further files start; the one that is downloading finishes.
+    pub(crate) paused: bool,
+    /// The one download currently running (the queue is sequential) and its cancel token.
+    pub(crate) current: Option<(String, CancellationToken)>,
 }
 
 pub(crate) struct AppState {
@@ -49,6 +53,16 @@ impl AppState {
     pub(crate) fn load() -> Self {
         let dir = config_dir();
         let settings: Settings = dir.as_ref().map(|d| load_json(&d.join("settings.json"))).unwrap_or_default();
+        // A previous run may have died mid-download; its UUID-named work files are
+        // unreachable now, so clear the work directory before the queue resumes.
+        // Only the currently configured download root is swept — fragments left under
+        // an abandoned location are harmless but stay until the user removes them.
+        let work = settings.download_root().join(WORK_DIR);
+        if work.is_dir() {
+            if let Err(error) = std::fs::remove_dir_all(&work) {
+                eprintln!("arkhive: could not clean {}: {error}", work.display());
+            }
+        }
         let mut library: Library = match &dir {
             Some(dir) if settings.persist_library => load_json(&dir.join("library.json")),
             _ => Library::default(),
