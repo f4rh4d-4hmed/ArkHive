@@ -55,6 +55,7 @@ beforeEach(() => {
   replies = {
     get_settings: () => ({ chunkMib: 4, speedLimitMbps: 0, theme: 'dark', proxies: [] }),
     get_ui_state: () => ({ libraryExpanded: [] }),
+    get_queue_state: () => ({ paused: false }),
     get_library: () => [],
     import_archive: () => structuredClone(archive)
   };
@@ -434,5 +435,159 @@ describe('archive view quick actions from the context menu', () => {
     expect(text('.context-menu .menu-item span')).toEqual(['Download folder']);
     click('.context-menu .menu-item');
     await vi.waitFor(() => expect(queued).toEqual([['video.mp4'], ['docs/readme.txt']]));
+  });
+});
+
+describe('download control', () => {
+  const active = [
+    { id: 'r1', archiveId: 'a1', archiveName: 'pack.zip', path: 'docs/readme.txt', size: 10, downloaded: 5, status: 'downloading' },
+    { id: 'r2', archiveId: 'a1', archiveName: 'pack.zip', path: 'video.mp4', size: 10, downloaded: 0, status: 'queued' },
+    { id: 'r3', archiveId: 'a1', archiveName: 'pack.zip', path: 'gone.txt', size: 10, downloaded: 0, status: 'failed', error: 'HTTP 500' },
+    { id: 'r4', archiveId: 'a1', archiveName: 'pack.zip', path: 'off.txt', size: 10, downloaded: 0, status: 'cancelled' }
+  ];
+
+  it('labels cancelled records and restart attempts', async () => {
+    replies.get_library = () => [structuredClone(active[1]), structuredClone(active[3]), { ...structuredClone(active[2]), status: 'queued', attempts: 2 }];
+    await boot();
+    click('[data-tab="library"]');
+    const metas = text('.download-meta span');
+    expect(metas).toContain('Cancelled');
+    expect(metas).toContain('Restarting — attempt 3 of 3');
+    expect($('.library-file[data-record="r4"] .status-dot').className).toContain('cancelled');
+  });
+
+  it('cancels an active download and retries a failed one from the context menu', async () => {
+    const calls = [];
+    let library = [structuredClone(active[0]), structuredClone(active[2]), structuredClone(active[3])];
+    const snapshot = () => library.map(record => ({ ...record }));
+    replies.get_library = snapshot;
+    replies.cancel_downloads = ({ request }) => {
+      library = library.map(record => request.ids.includes(record.id) ? { ...record, status: 'cancelled', downloaded: 0 } : record);
+      calls.push(['cancel', request.ids]);
+      return snapshot();
+    };
+    replies.retry_downloads = ({ request }) => {
+      library = library.map(record => request.ids.includes(record.id) ? { ...record, status: 'queued', downloaded: 0 } : record);
+      calls.push(['retry', request.ids]);
+      return snapshot();
+    };
+    await boot();
+    click('[data-tab="library"]');
+    rightClick('[data-record="r1"]');
+    expect(text('.context-menu .menu-item span')).toEqual(['Open', 'Show in folder', 'Cancel download', 'Remove from list']);
+    click('[data-menu-item="3"]');
+    await vi.waitFor(() => expect(calls).toEqual([['cancel', ['r1']]]));
+    rightClick('[data-record="r3"]');
+    expect(text('.context-menu .menu-item span')).toEqual(['Open', 'Show in folder', 'Retry download', 'Remove from list']);
+    click('[data-menu-item="3"]');
+    await vi.waitFor(() => expect(calls).toEqual([['cancel', ['r1']], ['retry', ['r3']]]));
+    // a cancelled record offers retry too
+    rightClick('[data-record="r4"]');
+    expect(text('.context-menu .menu-item span')).toContain('Retry download');
+  });
+
+  it('offers nothing extra for a completed file', async () => {
+    replies.get_library = () => [{ ...structuredClone(active[0]), status: 'complete', downloaded: 10 }];
+    await boot();
+    click('[data-tab="library"]');
+    rightClick('[data-record="r1"]');
+    expect(text('.context-menu .menu-item span')).toEqual(['Open', 'Show in folder', 'Remove from list']);
+  });
+
+  it('pauses and resumes the queue from the overview', async () => {
+    const calls = [];
+    replies.get_library = () => [structuredClone(active[0])];
+    replies.pause_queue = async () => { calls.push('pause'); return true; };
+    replies.resume_queue = async () => { calls.push('resume'); return false; };
+    await boot();
+    click('[data-tab="library"]');
+    click('[data-action="toggle-pause"]');
+    await vi.waitFor(() => expect(calls).toEqual(['pause']));
+    await vi.waitFor(() => expect($('[data-action="toggle-pause"] span').textContent).toBe('Resume'));
+    expect($('[data-lib-headline]').textContent).toContain('Paused');
+    click('[data-action="toggle-pause"]');
+    await vi.waitFor(() => expect(calls).toEqual(['pause', 'resume']));
+    await vi.waitFor(() => expect($('[data-action="toggle-pause"] span').textContent).toBe('Pause'));
+  });
+
+  it('restores the paused state at startup', async () => {
+    replies.get_queue_state = () => ({ paused: true });
+    replies.get_library = () => [structuredClone(active[0])];
+    await boot();
+    click('[data-tab="library"]');
+    expect($('[data-action="toggle-pause"] span').textContent).toBe('Resume');
+    expect($('[data-lib-headline]').textContent).toContain('Paused');
+  });
+});
+
+describe('download progress in the archive tree', () => {
+  const multi = {
+    ...archive,
+    entries: [
+      { path: 'docs/readme.txt', kind: 'file', size: 10, method: 'Stored' },
+      { path: 'docs/guide.txt', kind: 'file', size: 10, method: 'Stored' },
+      { path: 'video.mp4', kind: 'file', size: 20, method: 'Stored' }
+    ]
+  };
+  const records = [
+    { id: 'r1', archiveId: 'a1', archiveName: 'pack.zip', path: 'docs/readme.txt', size: 10, downloaded: 10, status: 'complete' },
+    { id: 'r2', archiveId: 'a1', archiveName: 'pack.zip', path: 'docs/guide.txt', size: 10, downloaded: 5, status: 'downloading' },
+    { id: 'r3', archiveId: 'a1', archiveName: 'pack.zip', path: 'video.mp4', size: 20, downloaded: 0, status: 'queued' }
+  ];
+
+  it('marks files and aggregates folders', async () => {
+    replies.import_archive = () => structuredClone(multi);
+    replies.get_library = () => records.map(record => ({ ...record }));
+    await boot();
+    await openArchive();
+    expect($('.tree-file[data-path="docs/readme.txt"] .tree-done')).not.toBeNull();
+    expect($('.tree-file[data-path="docs/guide.txt"] [data-file-bar] i').style.width).toBe('50%');
+    expect($('.tree-file[data-path="video.mp4"] [data-file-bar] i').style.width).toBe('0%');
+    // docs holds readme (10/10) and guide (5/10): 75%.
+    expect($('.folder-row[data-folder="docs"] [data-file-bar] i').style.width).toBe('75%');
+  });
+
+  it('shows a warning mark for failed and cancelled files', async () => {
+    replies.import_archive = () => structuredClone(multi);
+    replies.get_library = () => [
+      { ...structuredClone(records[0]), status: 'failed', error: 'HTTP 500' },
+      { ...structuredClone(records[1]), status: 'cancelled' },
+      structuredClone(records[2])
+    ];
+    await boot();
+    await openArchive();
+    const failed = $('.tree-file[data-path="docs/readme.txt"] .tree-failed');
+    expect(failed.title).toBe('HTTP 500');
+    expect($('.tree-file[data-path="docs/guide.txt"] .tree-failed').title).toBe('Cancelled');
+    // failed and cancelled files count as zero progress for their folder
+    expect($('.folder-row[data-folder="docs"] [data-file-bar] i').style.width).toBe('0%');
+  });
+
+  it('patches bars in place without rebuilding the tree', async () => {
+    const handlers = {};
+    listen.mockImplementation(async (name, handler) => { handlers[name] = handler; return () => {}; });
+    replies.import_archive = () => structuredClone(multi);
+    replies.get_library = () => records.map(record => ({ ...record }));
+    await boot();
+    await openArchive();
+    const tree = $('[data-file-tree]');
+    const row = $('.tree-file[data-path="docs/guide.txt"]');
+    handlers['download-progress']({ payload: { ...structuredClone(records[1]), downloaded: 8 } });
+    await settle();
+    expect($('[data-file-tree]')).toBe(tree, 'the tree element itself must survive');
+    expect($('.tree-file[data-path="docs/guide.txt"]')).toBe(row, 'the row must be patched, not replaced');
+    expect(row.querySelector('[data-file-bar] i').style.width).toBe('80%');
+    expect($('.folder-row[data-folder="docs"] [data-file-bar] i').style.width).toBe('90%');
+  });
+
+  it('leaves rows without a record unmarked', async () => {
+    replies.import_archive = () => structuredClone(multi);
+    await boot();
+    await openArchive();
+    for (const path of ['docs/readme.txt', 'docs/guide.txt', 'video.mp4']) {
+      const slot = $(`.tree-file[data-path="${path}"] > label > [data-file-progress]`);
+      expect(slot.innerHTML).toBe('');
+    }
+    expect($('.folder-row [data-file-bar]')).toBeNull();
   });
 });

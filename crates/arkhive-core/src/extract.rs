@@ -8,6 +8,7 @@ use std::{
 
 use crc32fast::Hasher;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use crate::cancel::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -50,12 +51,15 @@ impl Extractor {
     }
 
     /// Extracts one entry and returns where it was written. `progress` receives bytes fetched.
+    /// `cancel` stops the download between chunks, inside waits and inside a running
+    /// 7-Zip decode; a stopped download leaves no partial files behind.
     pub async fn extract(
         &mut self,
         session: &ArchiveSession,
         source: &ArchiveSource,
         entry: &ArchiveEntry,
         options: &ExtractOptions,
+        cancel: Option<&CancellationToken>,
         mut progress: impl FnMut(u64) + Send,
     ) -> Result<PathBuf> {
         if entry.encrypted { return Err(ArkError::msg("encrypted entries need a password workflow, which is not available yet")); }
@@ -71,17 +75,17 @@ impl Extractor {
                 }
                 let offset = resolve_zip_data_offset(&source, entry).await?;
                 if entry.method_code == 0 {
-                    copy_stored(&source, offset, entry, &output, options, progress).await?;
+                    copy_stored(&source, offset, entry, &output, options, cancel, progress).await?;
                 } else {
                     let packed = temp_sibling(&output, "arkpacked");
-                    fetch_range_to_temp(&source, offset, entry.packed_size, &packed, options.chunk, options.speed_mbps, progress).await?;
+                    fetch_range_to_temp(&source, offset, entry.packed_size, &packed, options.chunk, options.speed_mbps, cancel, progress).await?;
                     inflate_deflate(packed, output.clone(), entry.size, entry.crc32).await?;
                 }
             }
-            "RAR5" if entry.method_code == 0 => copy_stored(&source, entry.data_offset, entry, &output, options, progress).await?,
-            "RAR5" => extract_rar(&source, entry, &output, options, session.is_solid_rar, progress).await?,
+            "RAR5" if entry.method_code == 0 => copy_stored(&source, entry.data_offset, entry, &output, options, cancel, progress).await?,
+            "RAR5" => extract_rar(&source, entry, &output, options, session.is_solid_rar, cancel, progress).await?,
             "7z" => {
-                self.prepare_sevenz(session, &source, entry, options, &mut progress).await?;
+                self.prepare_sevenz(session, &source, entry, options, cancel, &mut progress).await?;
                 if entry.block.is_none() {
                     tokio::fs::File::create(&output).await?; // empty file: there is nothing to decode
                 } else {
@@ -89,7 +93,7 @@ impl Extractor {
                     let name = entry.raw_path.as_deref().unwrap_or(&entry.path);
                     let mut command = command_7zz()?;
                     command.args(["e", "-so", "-spd", "-p", "--"]).arg(&workspace.mirror_path).arg(name);
-                    write_tool_output(command, &output, entry).await?;
+                    write_tool_output(command, &output, entry, cancel).await?;
                 }
             }
             other => return Err(ArkError::Message(format!("unsupported archive format '{other}'"))),
@@ -97,7 +101,7 @@ impl Extractor {
         Ok(output)
     }
 
-    async fn prepare_sevenz(&mut self, session: &ArchiveSession, source: &ArchiveSource, entry: &ArchiveEntry, options: &ExtractOptions, progress: &mut (impl FnMut(u64) + Send)) -> Result<()> {
+    async fn prepare_sevenz(&mut self, session: &ArchiveSession, source: &ArchiveSource, entry: &ArchiveEntry, options: &ExtractOptions, cancel: Option<&CancellationToken>, progress: &mut (impl FnMut(u64) + Send)) -> Result<()> {
         let Some(block) = entry.block else { return Ok(()) };
         let layout = session.sevenz.as_ref().ok_or_else(|| ArkError::msg("7z layout was not retained by the index"))?;
         let &(offset, len) = layout.blocks.get(block as usize).ok_or_else(|| ArkError::msg("7z block is out of range"))?;
@@ -111,23 +115,51 @@ impl Extractor {
         let started = Instant::now();
         let mut done = 0u64;
         while done < len {
+            check_cancel(cancel)?;
             let take = (len - done).min(options.chunk as u64) as usize;
-            let bytes = source.read_range(offset + done, take).await?;
+            let bytes = tokio::select! {
+                bytes = source.read_range(offset + done, take) => bytes?,
+                _ = cancelled(cancel) => return Err(ArkError::Cancelled),
+            };
             workspace.mirror.write_range(offset + done, &bytes)?;
             done += take as u64;
             progress(done);
-            throttle(done, options.speed_mbps, started).await;
+            throttle(done, options.speed_mbps, started, cancel).await?;
         }
         workspace.mark_block(block);
         Ok(())
     }
 }
 
-async fn throttle(done: u64, speed_mbps: u32, started: Instant) {
+/// A cancellation check for the top of every fetch loop.
+fn check_cancel(cancel: Option<&CancellationToken>) -> Result<()> {
+    match cancel {
+        Some(token) if token.is_cancelled() => Err(ArkError::Cancelled),
+        _ => Ok(()),
+    }
+}
+
+/// Resolves when the token fires; without a token it never resolves, so it can be
+/// one arm of a `select!` that is simply never chosen.
+async fn cancelled(cancel: Option<&CancellationToken>) {
+    match cancel {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn throttle(done: u64, speed_mbps: u32, started: Instant, cancel: Option<&CancellationToken>) -> Result<()> {
     if speed_mbps > 0 {
         let theoretical = Duration::from_secs_f64(done as f64 / (speed_mbps as f64 * 1024.0 * 1024.0));
-        if theoretical > started.elapsed() { tokio::time::sleep(theoretical - started.elapsed()).await; }
+        let elapsed = started.elapsed();
+        if theoretical > elapsed {
+            tokio::select! {
+                _ = tokio::time::sleep(theoretical - elapsed) => {}
+                _ = cancelled(cancel) => return Err(ArkError::Cancelled),
+            }
+        }
     }
+    Ok(())
 }
 
 pub fn output_path(root: &Path, archive_name: &str, entry_path: &str) -> Result<PathBuf> {
@@ -161,19 +193,31 @@ fn temp_sibling(path: &Path, suffix: &str) -> PathBuf {
     path.with_extension(format!("{ext}.{suffix}"))
 }
 
-pub async fn fetch_range_to_temp(source: &ArchiveSource, start: u64, len: u64, partial: &Path, chunk: usize, speed_mbps: u32, mut on_progress: impl FnMut(u64) + Send) -> Result<()> {
+/// The temporary files an interrupted download of this entry may have left next to
+/// its output, so a restart can begin from a clean slate. UUID-named work files
+/// under WORK_DIR are swept at startup instead; they cannot be derived from a record.
+pub fn stale_partials(root: &Path, archive_name: &str, entry_path: &str) -> Vec<PathBuf> {
+    let Ok(output) = output_path(root, archive_name, entry_path) else { return vec![] };
+    ["arkpart", "arkpacked", "arkinflate"].iter().map(|suffix| temp_sibling(&output, suffix)).collect()
+}
+
+pub async fn fetch_range_to_temp(source: &ArchiveSource, start: u64, len: u64, partial: &Path, chunk: usize, speed_mbps: u32, cancel: Option<&CancellationToken>, mut on_progress: impl FnMut(u64) + Send) -> Result<()> {
     if let Some(parent) = partial.parent() { tokio::fs::create_dir_all(parent).await?; }
     let result = async {
         let mut file = tokio::fs::File::create(partial).await?;
         let mut offset = 0u64;
         let started = Instant::now();
         while offset < len {
+            check_cancel(cancel)?;
             let take = (len - offset).min(chunk as u64) as usize;
-            let bytes = source.read_range(start + offset, take).await?;
+            let bytes = tokio::select! {
+                bytes = source.read_range(start + offset, take) => bytes?,
+                _ = cancelled(cancel) => return Err(ArkError::Cancelled),
+            };
             file.write_all(&bytes).await?;
             offset += bytes.len() as u64;
             on_progress(offset);
-            throttle(offset, speed_mbps, started).await;
+            throttle(offset, speed_mbps, started, cancel).await?;
         }
         file.flush().await?;
         Ok(())
@@ -194,9 +238,9 @@ async fn finish(partial: &Path, output: &Path, checked: Result<()>) -> Result<()
     result
 }
 
-async fn copy_stored(source: &ArchiveSource, offset: u64, entry: &ArchiveEntry, output: &Path, options: &ExtractOptions, progress: impl FnMut(u64) + Send) -> Result<()> {
+async fn copy_stored(source: &ArchiveSource, offset: u64, entry: &ArchiveEntry, output: &Path, options: &ExtractOptions, cancel: Option<&CancellationToken>, progress: impl FnMut(u64) + Send) -> Result<()> {
     let partial = temp_sibling(output, "arkpart");
-    fetch_range_to_temp(source, offset, entry.packed_size, &partial, options.chunk, options.speed_mbps, progress).await?;
+    fetch_range_to_temp(source, offset, entry.packed_size, &partial, options.chunk, options.speed_mbps, cancel, progress).await?;
     let checked = verify_crc(partial.clone(), entry.crc32).await;
     finish(&partial, output, checked).await
 }
@@ -243,7 +287,8 @@ pub async fn inflate_deflate(packed: PathBuf, output: PathBuf, expected_size: u6
 
 /// Streams 7-Zip's standard output into the destination while checking size and CRC.
 /// The tool never chooses a path on disk, so archive names cannot escape the download folder.
-async fn write_tool_output(mut command: tokio::process::Command, output: &Path, entry: &ArchiveEntry) -> Result<()> {
+/// A cancelled download kills the child and leaves nothing behind.
+async fn write_tool_output(mut command: tokio::process::Command, output: &Path, entry: &ArchiveEntry, cancel: Option<&CancellationToken>) -> Result<()> {
     let partial = temp_sibling(output, "arkpart");
     command.stderr(std::process::Stdio::null());
     let checked: Result<()> = async {
@@ -254,12 +299,20 @@ async fn write_tool_output(mut command: tokio::process::Command, output: &Path, 
         let mut total = 0u64;
         let mut buffer = vec![0u8; 128 * 1024];
         loop {
-            let n = stdout.read(&mut buffer).await?;
-            if n == 0 { break; }
-            total += n as u64;
-            if total > entry.size { return Err(ArkError::msg("7-Zip produced more data than the entry should contain")); }
-            hasher.update(&buffer[..n]);
-            file.write_all(&buffer[..n]).await?;
+            tokio::select! {
+                read = stdout.read(&mut buffer) => {
+                    let n = read?;
+                    if n == 0 { break; }
+                    total += n as u64;
+                    if total > entry.size { return Err(ArkError::msg("7-Zip produced more data than the entry should contain")); }
+                    hasher.update(&buffer[..n]);
+                    file.write_all(&buffer[..n]).await?;
+                }
+                _ = cancelled(cancel) => {
+                    let _ = child.kill().await;
+                    return Err(ArkError::Cancelled);
+                }
+            }
         }
         file.flush().await?;
         let status = child.wait().await?;
@@ -272,13 +325,14 @@ async fn write_tool_output(mut command: tokio::process::Command, output: &Path, 
 }
 
 /// Builds a one-file RAR5 archive from the entry's own block and lets 7-Zip decode it.
-async fn extract_rar(source: &ArchiveSource, entry: &ArchiveEntry, output: &Path, options: &ExtractOptions, solid: bool, mut progress: impl FnMut(u64) + Send) -> Result<()> {
+async fn extract_rar(source: &ArchiveSource, entry: &ArchiveEntry, output: &Path, options: &ExtractOptions, solid: bool, cancel: Option<&CancellationToken>, mut progress: impl FnMut(u64) + Send) -> Result<()> {
     if solid { return Err(ArkError::msg("solid RAR extraction needs preceding archive data and is intentionally not fetched blindly; select a non-solid RAR or extract with a full archive tool")); }
     let work = options.root.join(WORK_DIR);
     let block_path = work.join(format!("{}.block", Uuid::new_v4()));
     let fragment = block_path.with_extension("rar");
     let result: Result<()> = async {
-        fetch_range_to_temp(source, entry.header_offset, entry.header_size + entry.packed_size, &block_path, options.chunk, options.speed_mbps, &mut progress).await?;
+        fetch_range_to_temp(source, entry.header_offset, entry.header_size + entry.packed_size, &block_path, options.chunk, options.speed_mbps, cancel, &mut progress).await?;
+        check_cancel(cancel)?; // do not spawn the decoder for a download that is already gone
         let mut file = tokio::fs::File::create(&fragment).await?;
         file.write_all(RAR5_SIGNATURE).await?;
         // A synthetic main header (size 3, type 1, no flags) so that offsets stored in the real one
@@ -291,7 +345,7 @@ async fn extract_rar(source: &ArchiveSource, entry: &ArchiveEntry, output: &Path
         drop(file.into_std().await);
         let mut command = command_7zz()?;
         command.args(["e", "-so", "-p", "--"]).arg(&fragment);
-        write_tool_output(command, output, entry).await
+        write_tool_output(command, output, entry, cancel).await
     }.await;
     let _ = tokio::fs::remove_file(&block_path).await;
     let _ = tokio::fs::remove_file(&fragment).await;
@@ -303,4 +357,28 @@ async fn write_block(file: &mut tokio::fs::File, body: [u8; 4]) -> Result<()> {
     file.write_all(&crc32fast::hash(&body).to_le_bytes()).await?;
     file.write_all(&body).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A speed-limited download parks inside `throttle` for a long time; a cancel
+    /// there must be honoured immediately instead of waiting the sleep out.
+    #[tokio::test]
+    async fn throttle_parks_only_until_the_token_fires() {
+        let token = CancellationToken::new();
+        let started = Instant::now();
+        tokio::spawn({
+            let token = token.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                token.cancel();
+            }
+        });
+        // 8 MiB at 1 MB/s would sleep for 8 seconds.
+        let result = throttle(8 * 1024 * 1024, 1, started, Some(&token)).await;
+        assert!(matches!(result, Err(ArkError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 }

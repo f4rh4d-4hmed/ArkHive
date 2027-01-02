@@ -29,6 +29,13 @@ groups can be removed from the list, and files or folders inside an open archive
 - 7z: fetches only the headers to list, and only the compressed block holding a file to extract it. In a solid archive that block can be large; the size is shown before you download.
 - RAR4/older, split archives, encrypted entries, compressed entries in solid RAR, and unsupported ZIP compression methods are rejected with a clear error rather than silently downloading the entire archive.
 
+Downloads answer to you: a file can be cancelled from its context menu (the one in flight stops at its next
+chunk boundary and nothing partial is left on disk), failed or cancelled ones queue again from the beginning,
+and a network failure restarts a download by itself — up to three attempts, then it waits for a manual retry.
+The queue can be paused from the Library: no new files start while the current one finishes, and closing
+ArkHive resumes it on the next launch. While an archive tab is open, its file tree shows a progress bar for
+every queued or downloading file and an aggregate bar on each folder.
+
 The library and queue are saved between launches (switch this off in settings), and library folders start
 collapsed — the ones you expand are remembered too. Links are saved; custom request
 headers and proxy credentials are not, so queued files from such links must be imported again after a restart.

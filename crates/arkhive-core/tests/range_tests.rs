@@ -160,7 +160,7 @@ async fn removes_partial_file_after_failed_download() {
     let dir = TempDir::new();
     let source = ArchiveSource::Local(dir.file("src.bin", b"short"));
     let partial = dir.0.join("out.bin.arkpart");
-    assert!(fetch_range_to_temp(&source, 0, 100, &partial, 4, 0, |_| {}).await.is_err());
+    assert!(fetch_range_to_temp(&source, 0, 100, &partial, 4, 0, None, |_| {}).await.is_err());
     assert!(!partial.exists());
 }
 

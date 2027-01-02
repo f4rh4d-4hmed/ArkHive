@@ -61,7 +61,7 @@ pub async fn open(name: &str) -> (RangeServer, ArchiveSession) {
 
 pub async fn extract_with(extractor: &mut Extractor, session: &ArchiveSession, path: &str, dir: &TempDir) -> Result<Vec<u8>> {
     let entry = session.info.entries.iter().find(|e| e.path == path).unwrap_or_else(|| panic!("no entry {path}"));
-    let out = extractor.extract(session, &session.source, entry, &ExtractOptions::new(dir.0.clone()), |_| {}).await?;
+    let out = extractor.extract(session, &session.source, entry, &ExtractOptions::new(dir.0.clone()), None, |_| {}).await?;
     Ok(std::fs::read(out).unwrap())
 }
 
