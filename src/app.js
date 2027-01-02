@@ -9,6 +9,7 @@ const state = {
   activeId: 'new-1',
   settings: { chunkMib: 4, speedLimitMbps: 0, theme: 'dark', proxies: [] },
   downloads: [],
+  queuePaused: false,
   selections: new Map(),
   filters: new Map(),
   collapsed: new Map(),
@@ -53,7 +54,9 @@ function icon(name) {
     trash: '<path d="M5 7h14"/><path d="M9.5 7V4.6h5V7"/><path d="M6.6 7l.7 12.4h9.4l.7-12.4"/><path d="M10 10.5v5.5M14 10.5v5.5"/>',
     'new-tab': '<rect x="4" y="4" width="16" height="16" rx="3.5"/><path d="M12 8.3v7.4M8.3 12h7.4"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 10.5v5M12 7.8v.1"/>',
-    spinner: '<path d="M20 12a8 8 0 1 1-2.3-5.7"/>'
+    spinner: '<path d="M20 12a8 8 0 1 1-2.3-5.7"/>',
+    pause: '<rect x="6.2" y="5" width="3.6" height="14" rx="1"/><rect x="14.2" y="5" width="3.6" height="14" rx="1"/>',
+    play: '<path d="M8.2 5.5v13l10.6-6.5z"/>'
   };
   return `<svg class="icon icon-${name}" viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.file}</svg>`;
 }
@@ -210,8 +213,79 @@ function importView(tab) {
   </section>`;
 }
 
+// --- Download progress inside an open archive's tree --------------------------
+
+function archiveProgressData(archiveId) {
+  const records = new Map();
+  const aggregates = new Map();
+  state.downloads.forEach(record => {
+    if (record.archiveId !== archiveId) return;
+    records.set(record.path, record);
+    const parts = record.path.split('/').filter(Boolean);
+    for (let i = 1; i < parts.length; i++) {
+      const prefix = parts.slice(0, i).join('/');
+      const agg = aggregates.get(prefix) || { done: 0, total: 0 };
+      const size = Number(record.size || 0);
+      agg.total += size;
+      if (record.status !== 'failed' && record.status !== 'cancelled') {
+        agg.done += Math.min(Number(record.downloaded || 0), size);
+      }
+      aggregates.set(prefix, agg);
+    }
+  });
+  return { records, aggregates };
+}
+
+function fileProgressHtml(record) {
+  if (!record) return '';
+  const percent = record.size ? Math.min(100, Math.round(record.downloaded / record.size * 100)) : 0;
+  if (record.status === 'complete') return `<i class="tree-done" title="Downloaded">${icon('check')}</i>`;
+  if (record.status === 'failed') return `<i class="tree-failed" title="${esc(record.error || 'Failed')}">${icon('warning')}</i>`;
+  if (record.status === 'cancelled') return `<i class="tree-failed" title="Cancelled">${icon('close')}</i>`;
+  return `<div class="tree-progress" data-file-bar><i style="width:${percent}%"></i></div>`;
+}
+
+function folderProgressHtml(agg) {
+  if (!agg || !agg.total) return '';
+  const percent = Math.min(100, Math.round(agg.done / agg.total * 100));
+  return `<div class="tree-progress${agg.done >= agg.total ? ' done' : ''}" data-file-bar><i style="width:${percent}%"></i></div>`;
+}
+
+// Patches the one file row and its ancestor folder rows in place: progress
+// events arrive per fetched chunk, and a tree rebuild would drop scroll and
+// collapse state (the regression the render-state fix once addressed).
+function patchTreeProgress(record) {
+  const tab = state.tabs.find(item => item.type === 'archive' && item.archive && item.archive.id === record.archiveId);
+  if (!tab || state.activeId !== tab.id) return;
+  const tree = document.querySelector(`[data-file-tree="${CSS.escape(tab.id)}"]`);
+  if (!tree) return;
+  const fileRow = tree.querySelector(`.tree-file[data-path="${CSS.escape(record.path)}"]`);
+  if (fileRow) {
+    const slot = fileRow.querySelector('[data-file-progress]');
+    if (slot) slot.innerHTML = fileProgressHtml(record);
+  }
+  const { aggregates } = archiveProgressData(record.archiveId);
+  const parts = record.path.split('/').filter(Boolean);
+  for (let i = 1; i < parts.length; i++) {
+    const prefix = parts.slice(0, i).join('/');
+    const folderRow = tree.querySelector(`.folder-row[data-folder="${CSS.escape(prefix)}"]`);
+    const slot = folderRow?.querySelector('[data-file-progress]');
+    if (slot) slot.innerHTML = folderProgressHtml(aggregates.get(prefix));
+  }
+}
+
+function patchArchiveTreeBars() {
+  const tab = activeTab();
+  if (tab?.type !== 'archive' || !tab.archive) return;
+  const tree = document.querySelector(`[data-file-tree="${CSS.escape(tab.id)}"]`);
+  if (!tree) return;
+  tree.innerHTML = archiveTreeHtml(tab);
+  tree.querySelectorAll('[data-partial="true"]').forEach(box => box.indeterminate = true);
+  syncArchiveSelectionDom(tab.id);
+}
+
 function archiveNode(node, context, path = '', depth = 0) {
-  const { selected, filter, collapsed } = context;
+  const { selected, filter, collapsed, records, aggregates } = context;
   const needle = (filter || '').toLowerCase();
   const blocks = [];
   [...node.folders.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([name, child]) => {
@@ -225,12 +299,12 @@ function archiveNode(node, context, path = '', depth = 0) {
     blocks.push(`<li class="tree-folder${isCollapsed ? ' collapsed' : ''}" style="--depth:${depth}"><div class="tree-row folder-row" data-folder="${esc(relative)}">
       <button class="folder-toggle" type="button" data-folder-toggle="${esc(relative)}" aria-expanded="${!isCollapsed}" aria-label="${isCollapsed ? 'Expand' : 'Collapse'} ${esc(name)}">${icon('chevron')}</button>
       <input type="checkbox" data-folder-select="${esc(relative)}" ${checked ? 'checked' : ''} ${partial ? 'data-partial="true"' : ''}/>
-      ${icon('folder')}<span>${esc(name)}</span><small>${bytes(child.totalSize)}</small><em title="${child.fileCount.toLocaleString()} ${child.fileCount === 1 ? 'file' : 'files'}">${child.fileCount.toLocaleString()}</em>
+      ${icon('folder')}<span>${esc(name)}</span><i data-file-progress>${folderProgressHtml(aggregates?.get(relative))}</i><small>${bytes(child.totalSize)}</small><em title="${child.fileCount.toLocaleString()} ${child.fileCount === 1 ? 'file' : 'files'}">${child.fileCount.toLocaleString()}</em>
     </div><ul>${archiveNode(child, context, relative, depth + 1)}</ul></li>`);
   });
   node.files.sort((a, b) => a.path.localeCompare(b.path)).forEach(file => {
     if (needle && !file.path.toLowerCase().includes(needle)) return;
-    blocks.push(`<li class="tree-file" style="--depth:${depth}"><label class="tree-row"><input type="checkbox" data-file-select="${esc(file.path)}" ${selected.has(file.path) ? 'checked' : ''}/>${icon('file')}<span title="${esc(file.path)}">${esc(file.path.split('/').pop())}</span><small>${bytes(file.size)}</small><em ${file.blockSize ? `class="solid-cost" title="In a solid block: extracting it fetches ${bytes(file.blockSize)}">${bytes(file.blockSize)} block` : `>${esc(file.method)}`}</em></label></li>`);
+    blocks.push(`<li class="tree-file" style="--depth:${depth}" data-path="${esc(file.path)}"><label class="tree-row"><input type="checkbox" data-file-select="${esc(file.path)}" ${selected.has(file.path) ? 'checked' : ''}/>${icon('file')}<span title="${esc(file.path)}">${esc(file.path.split('/').pop())}</span><i data-file-progress>${fileProgressHtml(records?.get(file.path))}</i><small>${bytes(file.size)}</small><em ${file.blockSize ? `class="solid-cost" title="In a solid block: extracting it fetches ${bytes(file.blockSize)}">${bytes(file.blockSize)} block` : `>${esc(file.method)}`}></em></label></li>`);
   });
   return blocks.join('');
 }
@@ -239,7 +313,8 @@ function archiveTreeHtml(tab) {
   const selected = state.selections.get(tab.id) || new Set();
   const filter = state.filters.get(tab.id) || '';
   const collapsed = state.collapsed.get(tab.id) || new Set();
-  const html = archiveNode(folderTree(tab.archive.entries), { selected, filter, collapsed });
+  const { records, aggregates } = archiveProgressData(tab.archive.id);
+  const html = archiveNode(folderTree(tab.archive.entries), { selected, filter, collapsed, records, aggregates });
   if (html) return html;
   if (tab.indexing) return `<li class="empty-tree indexing-empty">${icon('spinner')} Scanning archive headers…</li>`;
   return '<li class="empty-tree">No matching files</li>';
@@ -267,11 +342,12 @@ function archiveView(tab) {
 }
 
 function libraryStatus(record) {
-  return record.status === 'complete' ? 'done' : record.status === 'failed' ? 'failed' : record.status === 'downloading' ? 'active' : 'queued';
+  return record.status === 'complete' ? 'done' : record.status === 'failed' ? 'failed' : record.status === 'cancelled' ? 'cancelled' : record.status === 'downloading' ? 'active' : 'queued';
 }
 function libraryMetaHtml(record) {
   const percent = record.size ? Math.min(100, Math.round(record.downloaded / record.size * 100)) : 0;
-  const label = record.status === 'downloading' ? `${bytes(record.downloaded)} / ${bytes(record.size)}` : record.status === 'complete' ? bytes(record.size) : record.status === 'failed' ? esc(record.error || 'Failed') : 'Queued';
+  const attempts = Number(record.attempts || 0);
+  const label = record.status === 'downloading' ? `${bytes(record.downloaded)} / ${bytes(record.size)}` : record.status === 'complete' ? bytes(record.size) : record.status === 'failed' ? esc(record.error || 'Failed') : record.status === 'cancelled' ? 'Cancelled' : attempts ? `Restarting — attempt ${attempts + 1} of 3` : 'Queued';
   return `<span>${label}</span>${record.status === 'downloading' ? `<div class="mini-progress"><i style="width:${percent}%"></i></div>` : ''}`;
 }
 function libraryTree(node = { folders: new Map(), records: [] }, group = '', path = '') {
@@ -306,7 +382,8 @@ function libraryStats() {
 }
 function libraryHeadline(stats = libraryStats()) {
   if (!state.downloads.length) return 'Selected archive files land here in a sequential queue.';
-  return `${stats.active ? `${stats.active} downloading` : stats.queued ? `${stats.queued} in queue` : 'All clear'} · ${stats.complete} completed`;
+  const pace = state.queuePaused && (stats.active || stats.queued) ? `Paused · ${stats.queued} waiting · the current file finishes` : stats.active ? `${stats.active} downloading` : stats.queued ? `${stats.queued} in queue` : 'All clear';
+  return `${pace} · ${stats.complete} completed`;
 }
 function libraryTreeHtml() {
   const grouped = new Map();
@@ -320,7 +397,7 @@ function libraryTreeHtml() {
 function libraryView() {
   const stats = libraryStats();
   return `<section class="library-view view-enter"><header class="library-head"><div><div class="eyebrow"><span></span> Download workspace</div><h1>Your <em>Library</em></h1><p data-lib-headline>${esc(libraryHeadline(stats))}</p></div><button class="secondary-button" data-action="new-tab">${icon('plus')} New archive</button></header>
-    <section class="queue-overview"><div><span>QUEUE</span><strong data-lib-stat="queue">${stats.active + stats.queued}</strong><small>active & waiting</small></div><div><span>COMPLETE</span><strong data-lib-stat="complete">${stats.complete}</strong><small>files ready</small></div><div><span>TRANSFERRED</span><strong data-lib-stat="transferred">${bytes(stats.transferred)}</strong><small>${state.settings.persistLibrary === false ? 'this session' : 'in your library'}</small></div><div class="queue-mode">${icon('download')}<p><b>Sequential mode</b><br>One file at a time</p></div></section>
+    <section class="queue-overview"><div><span>QUEUE</span><strong data-lib-stat="queue">${stats.active + stats.queued}</strong><small>active & waiting</small></div><div><span>COMPLETE</span><strong data-lib-stat="complete">${stats.complete}</strong><small>files ready</small></div><div><span>TRANSFERRED</span><strong data-lib-stat="transferred">${bytes(stats.transferred)}</strong><small>${state.settings.persistLibrary === false ? 'this session' : 'in your library'}</small></div><div class="queue-mode" data-queue-mode>${queueModeHtml(stats)}</div></section>
     <section class="library-tree-shell" data-library-shell><div class="library-tree-title"><span>EXPLORER</span><span>${state.downloads.length} items</span></div>${libraryTreeHtml()}</section>
   </section>`;
 }
@@ -412,12 +489,18 @@ function contextMenuItemsFor(target) {
   const recordRow = target.closest('[data-record]');
   if (recordRow) {
     const recordId = recordRow.dataset.record;
-    return [
+    const record = state.downloads.find(item => item.id === recordId);
+    const items = [
       { icon: 'file', label: 'Open', run: () => openLibraryFile(recordId) },
-      { icon: 'folder', label: 'Show in folder', run: () => revealLibraryFile(recordId) },
-      'sep',
-      { icon: 'trash', label: 'Remove from list', danger: true, run: () => removeLibraryRecords([recordId]) }
+      { icon: 'folder', label: 'Show in folder', run: () => revealLibraryFile(recordId) }
     ];
+    if (record && (record.status === 'queued' || record.status === 'downloading')) {
+      items.push('sep', { icon: 'close', label: 'Cancel download', danger: true, run: () => cancelDownloads([recordId]) });
+    } else if (record && (record.status === 'failed' || record.status === 'cancelled')) {
+      items.push('sep', { icon: 'download', label: 'Retry download', run: () => retryDownloads([recordId]) });
+    }
+    items.push('sep', { icon: 'trash', label: 'Remove from list', danger: true, run: () => removeLibraryRecords([recordId]) });
+    return items;
   }
   // A folder — or the archive root itself — in the Library tree.
   const details = target.closest('details[data-lib-details]');
@@ -473,6 +556,29 @@ async function removeLibraryRecords(ids) {
     state.downloads = await invoke('remove_library_records', { request: { ids } });
     patchLibraryView();
     toast(ids.length === 1 ? 'Removed from the library.' : `Removed ${ids.length} files from the library.`, 'success');
+  } catch (error) { toast(String(error), 'error'); }
+}
+async function cancelDownloads(ids) {
+  if (!ids.length) return;
+  try {
+    state.downloads = await invoke('cancel_downloads', { request: { ids } });
+    patchLibraryView();
+    toast(ids.length === 1 ? 'Download cancelled.' : `Cancelled ${ids.length} downloads.`, 'normal');
+  } catch (error) { toast(String(error), 'error'); }
+}
+async function retryDownloads(ids) {
+  if (!ids.length) return;
+  try {
+    state.downloads = await invoke('retry_downloads', { request: { ids } });
+    patchLibraryView();
+    toast(ids.length === 1 ? 'Download queued again.' : `Retrying ${ids.length} files.`, 'success');
+  } catch (error) { toast(String(error), 'error'); }
+}
+async function togglePause() {
+  try {
+    state.queuePaused = await invoke(state.queuePaused ? 'resume_queue' : 'pause_queue');
+    patchLibraryView();
+    toast(state.queuePaused ? 'Queue paused — the current file finishes.' : 'Queue resumed.', 'normal');
   } catch (error) { toast(String(error), 'error'); }
 }
 function removeArchiveGroup(group) {
@@ -535,6 +641,11 @@ function openSettings() {
   renderSettingsOverlay();
 }
 
+function queueModeHtml(stats = libraryStats()) {
+  const paused = state.queuePaused;
+  return `${icon(paused ? 'play' : 'download')}<p><b>${paused ? 'Paused' : 'Sequential mode'}</b><br>${paused ? 'the current file finishes' : 'One file at a time'}</p><button type="button" class="secondary-button compact" data-action="toggle-pause" ${stats.active + stats.queued ? '' : 'disabled'}>${icon(paused ? 'play' : 'pause')}<span>${paused ? 'Resume' : 'Pause'}</span></button>`;
+}
+
 function patchLibraryStats() {
   const stats = libraryStats();
   const headline = document.querySelector('[data-lib-headline]');
@@ -545,6 +656,8 @@ function patchLibraryStats() {
   if (complete) complete.textContent = stats.complete;
   const transferred = document.querySelector('[data-lib-stat="transferred"]');
   if (transferred) transferred.textContent = bytes(stats.transferred);
+  const queueMode = document.querySelector('[data-queue-mode]');
+  if (queueMode) queueMode.innerHTML = queueModeHtml(stats);
 }
 function patchLibraryRecord(record) {
   const row = document.querySelector(`[data-record="${CSS.escape(record.id)}"]`);
@@ -564,6 +677,7 @@ function patchLibraryView() {
 async function refreshLibrary() {
   state.downloads = await invoke('get_library');
   patchLibraryView();
+  patchArchiveTreeBars();
 }
 function newTab() { const tab = { id: id(), type: 'new', title: 'New tab' }; state.tabs.push(tab); state.activeId = tab.id; render(); }
 function closeTab(tabId) {
@@ -950,6 +1064,7 @@ document.addEventListener('click', event => {
     case 'settings': openSettings(); break;
     case 'close-settings': closeSettings(); break;
     case 'clear-library': clearLibrary(); break;
+    case 'toggle-pause': togglePause(); break;
     case 'local-import': importLocal(); break;
     case 'select-all': { const tab = archiveTab(target.dataset.archiveTab); if (!tab?.archive) break; state.selections.set(tab.id, new Set(tab.archive.entries.filter(entry => entry.kind === 'file').map(entry => entry.path))); syncArchiveSelectionDom(tab.id); break; }
     case 'clear-selection': state.selections.set(target.dataset.archiveTab, new Set()); syncArchiveSelectionDom(target.dataset.archiveTab); break;
@@ -984,6 +1099,7 @@ document.addEventListener('keydown', event => {
 
 async function boot() {
   try { state.settings = await invoke('get_settings'); } catch { /* browser preview fallback */ }
+  try { state.queuePaused = Boolean((await invoke('get_queue_state')).paused); } catch { /* browser preview fallback */ }
   try { const ui = await invoke('get_ui_state'); state.libraryExpanded = new Set(ui?.libraryExpanded || []); } catch { /* browser preview fallback */ }
   try { await refreshLibrary(); } catch { /* browser preview fallback */ }
   try { await listen('download-progress', event => {
@@ -993,6 +1109,7 @@ async function boot() {
     // Progress fires per fetched chunk, so only patch the affected row and the
     // counters — a full render here reset folders and replayed animations.
     if (!patchLibraryRecord(item)) patchLibraryView();
+    patchTreeProgress(item);
   }); } catch { /* browser preview fallback */ }
   try { await listen('index-progress', event => handleIndexProgress(event.payload)); } catch { /* browser preview fallback */ }
   render();
