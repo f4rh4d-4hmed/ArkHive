@@ -44,6 +44,21 @@ pub fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
 }
 
+/// A ZIP whose entries use a compression method only the bundled tool decodes,
+/// built from the checked-in content files at test time — running these tests
+/// needs the sidecar anyway, and no binary fixture has to be checked in.
+pub async fn make_tool_zip(method: &str) -> Vec<u8> {
+    let dir = TempDir::new();
+    let archive = dir.0.join("made.zip");
+    let content = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/content");
+    let mut command = arkhive_core::tools::command_7zz().unwrap();
+    command.current_dir(&content).arg("a").arg("-spd").arg("-tzip").arg(format!("-m0={method}")).arg(&archive).arg("alpha.txt").arg("sub/beta.bin").arg("sub/gamma.txt");
+    let output = command.output().await.unwrap();
+    assert!(output.status.success(), "the sidecar could not build a {method} ZIP: {}",
+        String::from_utf8_lossy(&output.stderr).trim());
+    std::fs::read(&archive).unwrap()
+}
+
 pub fn content(name: &str) -> Vec<u8> {
     fixture(&format!("content/{name}"))
 }

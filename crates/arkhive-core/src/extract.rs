@@ -19,10 +19,14 @@ use crate::{
     rar5::RAR5_SIGNATURE,
     sevenz::Workspace,
     tools::command_7zz,
-    zip::resolve_zip_data_offset,
+    zip::{resolve_zip_data_offset, ZIP64_EOCD, ZIP64_LOCATOR, ZIP_CENTRAL, ZIP_EOCD, ZIP_LOCAL},
 };
 
 pub const WORK_DIR: &str = ".arkhive-fragments";
+
+/// ZIP methods without a built-in decoder, which the bundled 7-Zip can decode
+/// from a one-file fragment instead.
+const TOOL_ZIP_METHODS: [u16; 6] = [9, 12, 14, 93, 95, 98];
 
 pub struct ExtractOptions {
     pub root: PathBuf,
@@ -69,18 +73,20 @@ impl Extractor {
         let parent = output.parent().ok_or_else(|| ArkError::msg("unsafe output path"))?.to_path_buf();
         tokio::fs::create_dir_all(&parent).await?;
         match session.info.format.as_str() {
-            "ZIP" => {
-                if !matches!(entry.method_code, 0 | 8) {
-                    return Err(ArkError::Message(format!("ZIP method '{}' is indexed but extraction is not yet built in", entry.method)));
-                }
+            "ZIP" if entry.method_code == 0 || entry.method_code == 8 || TOOL_ZIP_METHODS.contains(&entry.method_code) => {
                 let offset = resolve_zip_data_offset(&source, entry).await?;
                 if entry.method_code == 0 {
                     copy_stored(&source, offset, entry, &output, options, cancel, progress).await?;
-                } else {
+                } else if entry.method_code == 8 {
                     let packed = temp_sibling(&output, "arkpacked");
                     fetch_range_to_temp(&source, offset, entry.packed_size, &packed, options.chunk, options.speed_mbps, cancel, progress).await?;
                     inflate_deflate(packed, output.clone(), entry.size, entry.crc32).await?;
+                } else {
+                    extract_zip_via_tool(&source, entry, offset, &output, options, cancel, progress).await?;
                 }
+            }
+            "ZIP" => {
+                return Err(ArkError::Message(format!("ZIP method '{}' is indexed but extraction is not built in", entry.method)));
             }
             "RAR5" if entry.method_code == 0 => copy_stored(&source, entry.data_offset, entry, &output, options, cancel, progress).await?,
             "RAR5" => extract_rar(&source, entry, &output, options, session.is_solid_rar, cancel, progress).await?,
@@ -324,6 +330,151 @@ async fn write_tool_output(mut command: tokio::process::Command, output: &Path, 
     finish(&partial, output, checked).await
 }
 
+// --- ZIP entries decoded by the bundled tool ----------------------------------
+
+fn put16(out: &mut Vec<u8>, value: u16) { out.extend_from_slice(&value.to_le_bytes()); }
+fn put32(out: &mut Vec<u8>, value: u32) { out.extend_from_slice(&value.to_le_bytes()); }
+fn put64(out: &mut Vec<u8>, value: u64) { out.extend_from_slice(&value.to_le_bytes()); }
+
+/// ZIP64 records are needed once a size cannot fit the classic header fields.
+fn zip_fragment_needs_zip64(entry: &ArchiveEntry) -> bool {
+    entry.size > u32::MAX as u64 || entry.packed_size > (u32::MAX as u64).saturating_sub(1024)
+}
+
+/// The local file header for the one entry the fragment holds. CRC and sizes
+/// come from the central directory — the only place a ZIP reliably records the
+/// real values — so no data descriptor is ever needed.
+fn zip_fragment_local_header(entry: &ArchiveEntry, name: &str) -> Vec<u8> {
+    let zip64 = zip_fragment_needs_zip64(entry);
+    let mut out = Vec::with_capacity(30 + name.len() + 24);
+    out.extend_from_slice(ZIP_LOCAL);
+    put16(&mut out, if zip64 { 45 } else { 20 }); // version needed
+    // UTF-8 name; LZMA streams carry an end-of-stream marker (bit 1), per the format.
+    put16(&mut out, if entry.method_code == 14 { 0x0802 } else { 0x0800 });
+    put16(&mut out, entry.method_code);
+    put16(&mut out, 0); // time
+    put16(&mut out, 0); // date
+    put32(&mut out, entry.crc32.unwrap_or(0));
+    put32(&mut out, u32::try_from(entry.packed_size).unwrap_or(u32::MAX));
+    put32(&mut out, u32::try_from(entry.size).unwrap_or(u32::MAX));
+    put16(&mut out, u16::try_from(name.len()).unwrap_or(u16::MAX));
+    if zip64 {
+        put16(&mut out, 20); // extra length: id + size + two u64 fields
+        put16(&mut out, 0x0001);
+        put16(&mut out, 16);
+        put64(&mut out, entry.size);
+        put64(&mut out, entry.packed_size);
+    } else {
+        put16(&mut out, 0);
+    }
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+/// The central-directory entry and end records that close the fragment; every
+/// offset is fragment-relative, so nothing from the original archive leaks in.
+fn zip_fragment_tail(entry: &ArchiveEntry, name: &str) -> Vec<u8> {
+    let zip64 = zip_fragment_needs_zip64(entry);
+    let header_len = zip_fragment_local_header(entry, name).len() as u64;
+    let cd_offset = header_len + entry.packed_size;
+    let mut cd = Vec::with_capacity(46 + name.len() + 28);
+    cd.extend_from_slice(ZIP_CENTRAL);
+    put16(&mut cd, if zip64 { 45 } else { 20 }); // version made by
+    put16(&mut cd, if zip64 { 45 } else { 20 }); // version needed
+    put16(&mut cd, if entry.method_code == 14 { 0x0802 } else { 0x0800 });
+    put16(&mut cd, entry.method_code);
+    put16(&mut cd, 0); // time
+    put16(&mut cd, 0); // date
+    put32(&mut cd, entry.crc32.unwrap_or(0));
+    put32(&mut cd, u32::try_from(entry.packed_size).unwrap_or(u32::MAX));
+    put32(&mut cd, u32::try_from(entry.size).unwrap_or(u32::MAX));
+    put16(&mut cd, u16::try_from(name.len()).unwrap_or(u16::MAX));
+    put16(&mut cd, if zip64 { 20 } else { 0 }); // extra length
+    put16(&mut cd, 0); // comment length
+    put16(&mut cd, 0); // disk number start
+    put16(&mut cd, 0); // internal attributes
+    put32(&mut cd, 0); // external attributes
+    put32(&mut cd, 0); // local header offset: the fragment starts with it
+    cd.extend_from_slice(name.as_bytes());
+    if zip64 {
+        put16(&mut cd, 0x0001);
+        put16(&mut cd, 16);
+        put64(&mut cd, entry.size);
+        put64(&mut cd, entry.packed_size);
+    }
+    let cd_size = cd.len() as u64;
+    let mut out = cd;
+    if zip64 {
+        out.extend_from_slice(ZIP64_EOCD);
+        put64(&mut out, 44); // size of this record past the marker
+        put16(&mut out, 45);
+        put16(&mut out, 45);
+        put32(&mut out, 0);
+        put32(&mut out, 0);
+        put64(&mut out, 1);
+        put64(&mut out, 1);
+        put64(&mut out, cd_size);
+        put64(&mut out, cd_offset);
+        out.extend_from_slice(ZIP64_LOCATOR);
+        put32(&mut out, 0);
+        put64(&mut out, cd_offset + cd_size);
+        put32(&mut out, 1);
+    }
+    out.extend_from_slice(ZIP_EOCD);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    if zip64 {
+        put16(&mut out, u16::MAX);
+        put16(&mut out, u16::MAX);
+        put32(&mut out, u32::MAX);
+        put32(&mut out, u32::MAX);
+    } else {
+        put16(&mut out, 1);
+        put16(&mut out, 1);
+        put32(&mut out, u32::try_from(cd_size).unwrap_or(u32::MAX));
+        put32(&mut out, u32::try_from(cd_offset).unwrap_or(u32::MAX));
+    }
+    put16(&mut out, 0);
+    out
+}
+
+/// Builds a one-file ZIP from the entry's own packed bytes and lets 7-Zip decode
+/// it — the same trick the RAR5 path uses. The packed stream is copied verbatim,
+/// so whatever framing the original encoder used carries over unchanged.
+async fn extract_zip_via_tool(
+    source: &ArchiveSource,
+    entry: &ArchiveEntry,
+    offset: u64,
+    output: &Path,
+    options: &ExtractOptions,
+    cancel: Option<&CancellationToken>,
+    mut progress: impl FnMut(u64) + Send,
+) -> Result<()> {
+    let work = options.root.join(WORK_DIR);
+    let fragment = work.join(format!("{}.zip", Uuid::new_v4()));
+    let packed = temp_sibling(output, "arkpacked");
+    let result: Result<()> = async {
+        fetch_range_to_temp(source, offset, entry.packed_size, &packed, options.chunk, options.speed_mbps, cancel, &mut progress).await?;
+        check_cancel(cancel)?; // do not spawn the decoder for a download that is already gone
+        tokio::fs::create_dir_all(&work).await?;
+        let name = &entry.path;
+        let mut file = tokio::fs::File::create(&fragment).await?;
+        file.write_all(&zip_fragment_local_header(entry, name)).await?;
+        tokio::io::copy(&mut tokio::fs::File::open(&packed).await?, &mut file).await?;
+        file.write_all(&zip_fragment_tail(entry, name)).await?;
+        file.flush().await?;
+        // Wait until the handle is really closed: 7-Zip on Windows cannot open a file held for writing.
+        drop(file.into_std().await);
+        let mut command = command_7zz()?;
+        command.args(["e", "-so", "-spd", "-p", "--"]).arg(&fragment).arg(name);
+        write_tool_output(command, output, entry, cancel).await
+    }.await;
+    let _ = tokio::fs::remove_file(&packed).await;
+    let _ = tokio::fs::remove_file(&fragment).await;
+    let _ = tokio::fs::remove_dir(&work).await;
+    result
+}
+
 /// Builds a one-file RAR5 archive from the entry's own block and lets 7-Zip decode it.
 async fn extract_rar(source: &ArchiveSource, entry: &ArchiveEntry, output: &Path, options: &ExtractOptions, solid: bool, cancel: Option<&CancellationToken>, mut progress: impl FnMut(u64) + Send) -> Result<()> {
     if solid { return Err(ArkError::msg("solid RAR extraction needs preceding archive data and is intentionally not fetched blindly; select a non-solid RAR or extract with a full archive tool")); }
@@ -362,6 +513,7 @@ async fn write_block(file: &mut tokio::fs::File, body: [u8; 4]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bytes::{le_u16, le_u32, le_u64};
 
     /// A speed-limited download parks inside `throttle` for a long time; a cancel
     /// there must be honoured immediately instead of waiting the sleep out.
@@ -380,5 +532,45 @@ mod tests {
         let result = throttle(8 * 1024 * 1024, 1, started, Some(&token)).await;
         assert!(matches!(result, Err(ArkError::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn zip_fragment_records_match_the_entry() {
+        let entry = ArchiveEntry {
+            path: "dir/a.bin".into(), kind: "file".into(), size: 99, packed_size: 42,
+            method: "BZip2".into(), method_code: 12, crc32: Some(0x1234_5678), ..Default::default()
+        };
+        let name = "dir/a.bin";
+        let header = zip_fragment_local_header(&entry, name);
+        assert_eq!(&header[0..4], ZIP_LOCAL);
+        assert_eq!(le_u16(&header, 4).unwrap(), 20); // version needed
+        assert_eq!(le_u16(&header, 8).unwrap(), 12); // method
+        assert_eq!(le_u32(&header, 14).unwrap(), 0x1234_5678); // crc
+        assert_eq!(le_u32(&header, 18).unwrap(), 42); // packed
+        assert_eq!(le_u32(&header, 22).unwrap(), 99); // unpacked
+        assert_eq!(le_u16(&header, 26).unwrap(), name.len() as u16);
+        assert_eq!(le_u16(&header, 28).unwrap(), 0); // no extra field
+
+        let tail = zip_fragment_tail(&entry, name);
+        let eocd = tail.len() - 22;
+        assert_eq!(&tail[eocd..eocd + 4], ZIP_EOCD);
+        assert_eq!(le_u16(&tail, eocd + 8).unwrap(), 1); // one entry on the disk and in total
+        assert_eq!(le_u32(&tail, eocd + 12).unwrap() as usize, tail.len() - 22); // central directory size
+        assert_eq!(le_u32(&tail, eocd + 16).unwrap() as usize, header.len() + 42); // where the directory starts
+        assert_eq!(tail.windows(4).position(|w| w == ZIP64_EOCD), None, "small entries need no ZIP64 records");
+
+        // The big variant moves the real sizes into ZIP64 fields.
+        let big = ArchiveEntry { size: 5 << 32, packed_size: 4 << 32, ..entry.clone() };
+        let header64 = zip_fragment_local_header(&big, name);
+        assert_eq!(le_u16(&header64, 4).unwrap(), 45);
+        assert_eq!(le_u32(&header64, 18).unwrap(), u32::MAX);
+        assert_eq!(le_u32(&header64, 22).unwrap(), u32::MAX);
+        assert_eq!(le_u64(&header64, 34).unwrap(), 5 << 32); // unpacked, in the extra field
+        assert_eq!(le_u64(&header64, 42).unwrap(), 4 << 32); // packed
+        let tail64 = zip_fragment_tail(&big, name);
+        assert!(tail64.windows(4).any(|w| w == ZIP64_EOCD));
+        assert!(tail64.windows(4).any(|w| w == ZIP64_LOCATOR));
+        let eocd64 = tail64.len() - 22;
+        assert_eq!(le_u16(&tail64, eocd64 + 8).unwrap(), u16::MAX); // counts overflowed into the ZIP64 record
     }
 }

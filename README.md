@@ -24,7 +24,8 @@ groups can be removed from the list, and files or folders inside an open archive
 
 ## Current format behavior
 
-- ZIP and ZIP64: indexes the central directory without fetching file data. Stored and Deflate entries extract natively and are CRC checked.
+- ZIP and ZIP64: indexes the central directory without fetching file data. Stored and Deflate entries extract natively and are CRC checked;
+  BZip2, LZMA, Zstandard, xz, Deflate64 and PPMd entries extract through the bundled 7-Zip, which decodes a one-file fragment of just that entry.
 - RAR5: indexes CRC-checked header blocks with range reads. Stored files extract natively; non-solid compressed entries are decompressed by the bundled 7-Zip from a small, constructed archive fragment.
 - 7z: fetches only the headers to list, and only the compressed block holding a file to extract it. In a solid archive that block can be large; the size is shown before you download.
 - RAR4/older, split archives, encrypted entries, compressed entries in solid RAR, and unsupported ZIP compression methods are rejected with a clear error rather than silently downloading the entire archive.
