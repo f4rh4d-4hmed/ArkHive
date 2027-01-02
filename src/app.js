@@ -304,7 +304,7 @@ function archiveNode(node, context, path = '', depth = 0) {
   });
   node.files.sort((a, b) => a.path.localeCompare(b.path)).forEach(file => {
     if (needle && !file.path.toLowerCase().includes(needle)) return;
-    blocks.push(`<li class="tree-file" style="--depth:${depth}" data-path="${esc(file.path)}"><label class="tree-row"><input type="checkbox" data-file-select="${esc(file.path)}" ${selected.has(file.path) ? 'checked' : ''}/>${icon('file')}<span title="${esc(file.path)}">${esc(file.path.split('/').pop())}</span><i data-file-progress>${fileProgressHtml(records?.get(file.path))}</i><small>${bytes(file.size)}</small><em ${file.blockSize ? `class="solid-cost" title="In a solid block: extracting it fetches ${bytes(file.blockSize)}">${bytes(file.blockSize)} block` : `>${esc(file.method)}`}></em></label></li>`);
+    blocks.push(`<li class="tree-file" style="--depth:${depth}" data-path="${esc(file.path)}"><label class="tree-row"><input type="checkbox" data-file-select="${esc(file.path)}" ${selected.has(file.path) ? 'checked' : ''}/>${icon('file')}<span title="${esc(file.path)}">${esc(file.path.split('/').pop())}</span><i data-file-progress>${fileProgressHtml(records?.get(file.path))}</i><small>${bytes(file.size)}</small><em ${file.blockSize ? `class="solid-cost" title="In a solid block: extracting it fetches ${bytes(file.blockSize)}">${bytes(file.blockSize)} block` : `>${esc(file.method)}`}</em></label></li>`);
   });
   return blocks.join('');
 }

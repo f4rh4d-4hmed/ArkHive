@@ -66,7 +66,7 @@ pub async fn extract_with(extractor: &mut Extractor, session: &ArchiveSession, p
 }
 
 pub async fn extract(session: &ArchiveSession, path: &str, dir: &TempDir) -> Result<Vec<u8>> {
-    extract_with(&mut Extractor::default(), session, path, dir)
+    extract_with(&mut Extractor::default(), session, path, dir).await
 }
 
 /// Every regular file below `dir`: used to prove failures leave nothing behind.
@@ -166,7 +166,7 @@ pub fn rar_file(name: &str, data: &[u8], extra: &[u8], split_flags: u64) -> Vec<
     body.extend_from_slice(name.as_bytes());
     body.extend_from_slice(extra);
     let mut out = rar_block(&body);
-    out.extend(data);
+    out.extend_from_slice(data);
     out
 }
 

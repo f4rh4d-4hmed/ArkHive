@@ -34,7 +34,7 @@ fn parse(command: &str, args: &[String]) -> Result<Args, String> {
             "--json" if matches!(command, "verify" | "list" | "index" | "extract") => out.json = true,
             "--file" if command == "extract" => out.files.push(value()?),
             "-o" if matches!(command, "index" | "extract") => out.output = Some(value()?.into()),
-            "--output-dir" if matches!(command, "index" | "extract") => out.output = Some(value()?.into()),
+            "--output-dir" => out.output = Some(value()?.into()),
             "--header" => out.headers.push(value()?),
             "--user-agent" => out.net.user_agent = value()?,
             "--timeout" => out.net.timeout_secs = value()?.parse().ok().filter(|n| *n > 0).ok_or("--timeout needs a positive number of seconds")?,
