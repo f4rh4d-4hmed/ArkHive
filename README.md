@@ -24,10 +24,18 @@ groups can be removed from the list, and files or folders inside an open archive
 
 ## Current format behavior
 
-- ZIP and ZIP64: indexes the central directory without fetching file data. Stored and Deflate entries extract natively and are CRC checked.
+- ZIP and ZIP64: indexes the central directory without fetching file data. Stored and Deflate entries extract natively and are CRC checked;
+  BZip2, LZMA, Zstandard, xz, Deflate64 and PPMd entries extract through the bundled 7-Zip, which decodes a one-file fragment of just that entry.
 - RAR5: indexes CRC-checked header blocks with range reads. Stored files extract natively; non-solid compressed entries are decompressed by the bundled 7-Zip from a small, constructed archive fragment.
 - 7z: fetches only the headers to list, and only the compressed block holding a file to extract it. In a solid archive that block can be large; the size is shown before you download.
 - RAR4/older, split archives, encrypted entries, compressed entries in solid RAR, and unsupported ZIP compression methods are rejected with a clear error rather than silently downloading the entire archive.
+
+Downloads answer to you: a file can be cancelled from its context menu (the one in flight stops at its next
+chunk boundary and nothing partial is left on disk), failed or cancelled ones queue again from the beginning,
+and a network failure restarts a download by itself — up to three attempts, then it waits for a manual retry.
+The queue can be paused from the Library: no new files start while the current one finishes, and closing
+ArkHive resumes it on the next launch. While an archive tab is open, its file tree shows a progress bar for
+every queued or downloading file and an aggregate bar on each folder.
 
 The library and queue are saved between launches (switch this off in settings), and library folders start
 collapsed — the ones you expand are remembered too. Links are saved; custom request

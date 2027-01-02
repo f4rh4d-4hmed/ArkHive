@@ -161,7 +161,7 @@ async fn extract(args: &Args, session: &ArchiveSession) -> i32 {
                 if entry.block_size > 0 && fetch > 0 {
                     eprintln!("{name}: entry sits in a shared {}-byte compressed block; fetching {fetch} bytes", entry.block_size);
                 }
-                extractor.extract(session, &session.source, entry, &options, |_| {}).await
+                extractor.extract(session, &session.source, entry, &options, None, |_| {}).await
             }
             None => Err(ArkError::msg("no file with this name in the archive")),
         };

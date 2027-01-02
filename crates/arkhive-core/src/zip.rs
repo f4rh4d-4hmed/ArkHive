@@ -17,7 +17,7 @@ const ZIP_TAIL_FALLBACK: u64 = 131_072;
 const INDEX_ENTRY_BATCH: usize = 160;
 
 pub fn zip_method_name(method: u16) -> &'static str {
-    match method { 0 => "Stored", 8 => "Deflate", 12 => "BZip2", 14 => "LZMA", 93 => "Zstandard", 99 => "AES", _ => "Other" }
+    match method { 0 => "Stored", 8 => "Deflate", 9 => "Deflate64", 12 => "BZip2", 14 => "LZMA", 93 => "Zstandard", 95 => "xz", 98 => "PPMd", 99 => "AES", _ => "Other" }
 }
 
 pub fn parse_zip_cd_entry(cd: &[u8], pos: usize, shift: u64) -> Result<Option<(ArchiveEntry, usize)>> {
